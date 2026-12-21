@@ -15,6 +15,10 @@ extern "C" {
 #define RETRO_API_VERSION 1
 
 #define RETRO_ENVIRONMENT_EXPERIMENTAL 0x10000
+#define RETRO_ENVIRONMENT_PRIVATE 0x20000
+/* Private core-to-frontend notification: data points to a bool; true while a
+   game has text input mode enabled (Input.text_input = true). */
+#define RPGMAKERXP_ENV_TEXT_INPUT_MODE (RETRO_ENVIRONMENT_PRIVATE | 1)
 
 /* Environment commands. */
 #define RETRO_ENVIRONMENT_SET_ROTATION 1

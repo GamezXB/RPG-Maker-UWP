@@ -75,6 +75,7 @@ void host_render_upload_soft(const void* xrgb, int w, int h, int pitch);
 void host_render_present(int src_w, int src_h, int is_hw);
 void host_render_set_fps(float fps);
 void host_render_set_fps_visible(int visible);
+void host_render_set_vkb(int visible, int page, int shift, int cursor, int flash);
 void host_render_message(const char* title, const char* const* lines, int nlines, int frame,
                          int accent_r, int accent_g, int accent_b, const char* footer);
 

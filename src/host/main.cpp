@@ -10,6 +10,7 @@
 
 #include "host.h"
 #include "libretro.h"
+#include "vkb.h"
 
 #ifndef RETRO_HW_FRAME_BUFFER_VALID
 #define RETRO_HW_FRAME_BUFFER_VALID ((void*)(intptr_t)-1)
@@ -174,6 +175,7 @@ static const char* const k_builtin_overrides[][2] = {
     {"mkxp-z_scancode-6", "button-13"},
     {"mkxp-z_scancode-29", "button-11"},
     {"mkxp-z_preload-6669786e756d2e7262", "enabled"}, /* fixnum.rb */
+    {"mkxp-z_preload-696e7075746669782e7262", "enabled"}, /* inputfix.rb */
     {"mkxp-z_preload-706572662e7262", "enabled"}, /* perf.rb */
 };
 
@@ -314,7 +316,7 @@ static void install_packaged_overrides(void) {
     snprintf(dir, sizeof dir, "%s\\System\\mkxp-z\\Scripts\\Preload", g_save_root);
     CreateDirectoryA(dir, NULL);
     int copied = 0, failed = 0, absent = 0;
-    static const char* const preloads[] = { "fixnum.rb", "perf.rb" };
+    static const char* const preloads[] = { "fixnum.rb", "inputfix.rb", "perf.rb" };
     for (size_t i = 0; i < sizeof preloads / sizeof preloads[0]; i++) {
         snprintf(src, sizeof src, "%s\\overrides\\preload\\%s", g_exe_dir, preloads[i]);
         snprintf(dst, sizeof dst, "%s\\%s", dir, preloads[i]);
@@ -448,6 +450,326 @@ static void keyboard_bridge(int down, unsigned retro_key, uint32_t character, ui
     if (g_core_key_cb) g_core_key_cb(down != 0, retro_key, character, modifiers);
 }
 
+/* ------------------------------------------------------------------ virtual keyboard */
+
+static int g_vkb_open = 0;
+static int g_vkb_page = 0;
+static int g_vkb_cursor = 0;
+static int g_vkb_shift = 1;
+static int g_vkb_shift_locked = 0;
+static int g_vkb_flash_idx = -1;
+static uint64_t g_vkb_flash_until_us = 0;
+static int g_vkb_pending_release = 0;
+static unsigned g_vkb_pending_key = 0;
+static uint32_t g_vkb_prev_buttons = 0;
+static int g_vkb_held_dir = 0;
+static uint64_t g_vkb_repeat_next_us = 0;
+static int g_vkb_text_mode = 0;
+static int g_vkb_just_opened = 0;
+static int g_prev_rs_phys = 0;
+
+static const VkbKey* vkb_page_table(int page, int* count) {
+    if (page == 1) {
+        if (count) *count = (int)(sizeof g_vkb_symbols / sizeof g_vkb_symbols[0]);
+        return g_vkb_symbols;
+    }
+    if (count) *count = (int)(sizeof g_vkb_letters / sizeof g_vkb_letters[0]);
+    return g_vkb_letters;
+}
+
+static int vkb_find_action(int page, int action) {
+    int n = 0;
+    const VkbKey* t = vkb_page_table(page, &n);
+    for (int i = 0; i < n; i++)
+        if ((int)t[i].action == action) return i;
+    return -1;
+}
+
+static int vkb_find_space(int page) {
+    int n = 0;
+    const VkbKey* t = vkb_page_table(page, &n);
+    for (int i = 0; i < n; i++)
+        if (t[i].action == VKB_ACT_CHAR && t[i].ch == ' ') return i;
+    return -1;
+}
+
+static void vkb_flash_index(int idx) {
+    if (idx < 0) return;
+    g_vkb_flash_idx = idx;
+    g_vkb_flash_until_us = host_now_us() + 160000ull;
+}
+
+static void vkb_flash_action(int action) { vkb_flash_index(vkb_find_action(g_vkb_page, action)); }
+
+/* Send one key press to the core and remember to send its release on the next
+   input poll, so Input.trigger? / Input.triggerex? see a clean press edge. */
+static void vkb_send_key(unsigned retrok, uint32_t ch) {
+    if (g_vkb_pending_release) {
+        keyboard_bridge(0, g_vkb_pending_key, 0, 0);
+        g_vkb_pending_release = 0;
+    }
+    if (!g_core_key_cb) {
+        host_log("vkb: no core keyboard callback; key dropped");
+        return;
+    }
+    keyboard_bridge(1, retrok, ch, 0);
+    g_vkb_pending_release = 1;
+    g_vkb_pending_key = retrok;
+}
+
+static void vkb_close(const char* why) {
+    if (!g_vkb_open) return;
+    g_vkb_open = 0;
+    g_vkb_prev_buttons = 0;
+    g_vkb_held_dir = 0;
+    g_vkb_flash_idx = -1;
+    host_log("vkb: closed (%s)", why);
+}
+
+static void vkb_open(const char* why) {
+    if (g_vkb_open) return;
+    g_vkb_open = 1;
+    g_vkb_page = 0;
+    g_vkb_cursor = 0;
+    g_vkb_shift = 1;
+    g_vkb_shift_locked = 0;
+    g_vkb_flash_idx = -1;
+    g_vkb_flash_until_us = 0;
+    g_vkb_prev_buttons = 0;
+    g_vkb_held_dir = 0;
+    g_vkb_repeat_next_us = 0;
+    g_vkb_just_opened = 1;
+    host_log("vkb: opened (%s)", why);
+}
+
+static void vkb_reset(void) {
+    g_vkb_open = 0;
+    g_vkb_text_mode = 0;
+    g_vkb_page = 0;
+    g_vkb_cursor = 0;
+    g_vkb_shift = 1;
+    g_vkb_shift_locked = 0;
+    g_vkb_flash_idx = -1;
+    g_vkb_flash_until_us = 0;
+    g_vkb_pending_release = 0;
+    g_vkb_pending_key = 0;
+    g_vkb_prev_buttons = 0;
+    g_vkb_held_dir = 0;
+    g_vkb_repeat_next_us = 0;
+    g_vkb_just_opened = 0;
+    g_prev_rs_phys = 0;
+    host_render_set_vkb(0, 0, 1, 0, -1);
+}
+
+static void vkb_core_text_mode(int active) {
+    g_vkb_text_mode = active ? 1 : 0;
+    host_log("vkb: core text input %s", active ? "on" : "off");
+    if (active) vkb_open("text input");
+    else vkb_close("text input off");
+}
+
+static void vkb_toggle_shift(void) {
+    g_vkb_shift = !g_vkb_shift;
+    g_vkb_shift_locked = g_vkb_shift;
+    host_log("vkb: case %s", g_vkb_shift ? "UPPER" : "lower");
+}
+
+static void vkb_clamp_cursor(void) {
+    int n = 0;
+    vkb_page_table(g_vkb_page, &n);
+    if (g_vkb_cursor < 0) g_vkb_cursor = 0;
+    if (g_vkb_cursor >= n) g_vkb_cursor = n - 1;
+}
+
+static void vkb_activate_key(void) {
+    int n = 0;
+    const VkbKey* t = vkb_page_table(g_vkb_page, &n);
+    if (g_vkb_cursor < 0 || g_vkb_cursor >= n) return;
+    const VkbKey& k = t[g_vkb_cursor];
+    vkb_flash_index(g_vkb_cursor);
+    switch (k.action) {
+    case VKB_ACT_LETTER: {
+        char lower = (char)k.ch;
+        char out = g_vkb_shift ? (char)(lower - 'a' + 'A') : lower;
+        vkb_send_key((unsigned)k.retrok, (uint32_t)(unsigned char)out);
+        host_log("vkb: type letter");
+        if (g_vkb_shift && !g_vkb_shift_locked) g_vkb_shift = 0;
+        break;
+    }
+    case VKB_ACT_CHAR:
+        vkb_send_key((unsigned)k.retrok, (uint32_t)(unsigned char)k.ch);
+        host_log(k.ch == ' ' ? "vkb: space" : "vkb: type symbol");
+        break;
+    case VKB_ACT_SHIFT:
+        vkb_toggle_shift();
+        break;
+    case VKB_ACT_PAGE:
+        g_vkb_page = g_vkb_page ? 0 : 1;
+        g_vkb_flash_idx = -1;
+        vkb_clamp_cursor();
+        host_log("vkb: page %s", g_vkb_page ? "symbols" : "letters");
+        break;
+    case VKB_ACT_DEL:
+        vkb_send_key(RETROK_BACKSPACE, 0);
+        host_log("vkb: backspace");
+        break;
+    case VKB_ACT_OK:
+        vkb_send_key(RETROK_RETURN, 0);
+        host_log("vkb: enter");
+        if (!g_vkb_text_mode) vkb_close("manual ok");
+        break;
+    case VKB_ACT_ESC:
+        vkb_send_key(RETROK_ESCAPE, 0);
+        host_log("vkb: escape");
+        if (!g_vkb_text_mode) vkb_close("manual cancel");
+        break;
+    }
+}
+
+static void vkb_move_cursor(int dir) {
+    int n = 0;
+    const VkbKey* t = vkb_page_table(g_vkb_page, &n);
+    if (g_vkb_cursor < 0 || g_vkb_cursor >= n) return;
+    const VkbKey* cur = &t[g_vkb_cursor];
+    int best = -1;
+    if (dir == 3 || dir == 4) { /* left / right, wrap inside the row */
+        float best_edge = 0.0f;
+        for (int i = 0; i < n; i++) {
+            if (i == g_vkb_cursor || t[i].row != cur->row) continue;
+            if (dir == 3) {
+                if (t[i].x + t[i].w <= cur->x + 0.001f) {
+                    float edge = t[i].x + t[i].w;
+                    if (best < 0 || edge > best_edge) { best = i; best_edge = edge; }
+                }
+            } else {
+                if (t[i].x >= cur->x + cur->w - 0.001f) {
+                    float edge = t[i].x;
+                    if (best < 0 || edge < best_edge) { best = i; best_edge = edge; }
+                }
+            }
+        }
+        if (best < 0) {
+            for (int i = 0; i < n; i++) {
+                if (i == g_vkb_cursor || t[i].row != cur->row) continue;
+                float c = t[i].x + t[i].w * 0.5f;
+                if (best < 0) { best = i; continue; }
+                float bc = t[best].x + t[best].w * 0.5f;
+                if (dir == 3 ? (c > bc) : (c < bc)) best = i;
+            }
+        }
+    } else if (dir == 1 || dir == 2) { /* up / down, nearest x center in the next row */
+        int target_row = cur->row + (dir == 1 ? -1 : 1);
+        if (target_row < 0 || target_row > 3) return;
+        float cx = cur->x + cur->w * 0.5f;
+        float best_d = 1.0e9f;
+        for (int i = 0; i < n; i++) {
+            if (t[i].row != target_row) continue;
+            float c = t[i].x + t[i].w * 0.5f;
+            float d = c > cx ? c - cx : cx - c;
+            if (d < best_d) { best_d = d; best = i; }
+        }
+    }
+    if (best >= 0) g_vkb_cursor = best;
+}
+
+static void vkb_poll(uint32_t pad_buttons, int32_t lx, int32_t ly, int pad_ok, int* consume_pad) {
+    if (g_vkb_pending_release) {
+        keyboard_bridge(0, g_vkb_pending_key, 0, 0);
+        g_vkb_pending_release = 0;
+    }
+    uint32_t vb = pad_ok ? pad_buttons : 0;
+    int rs_down = (vb & HOST_PAD_RS) != 0;
+    int rs_edge = rs_down && !g_prev_rs_phys;
+    g_prev_rs_phys = rs_down;
+    if (!g_vkb_open) {
+        if (rs_edge) {
+            vkb_open("manual toggle");
+            g_vkb_prev_buttons = vb;
+            *consume_pad = 1;
+        }
+        return;
+    }
+    *consume_pad = 1;
+    if (pad_ok) {
+        if (ly > 16000) vb |= HOST_PAD_UP;
+        if (ly < -16000) vb |= HOST_PAD_DOWN;
+        if (lx < -16000) vb |= HOST_PAD_LEFT;
+        if (lx > 16000) vb |= HOST_PAD_RIGHT;
+    }
+    uint64_t now = host_now_us();
+    int dir = 0;
+    if (vb & HOST_PAD_UP) dir = 1;
+    else if (vb & HOST_PAD_DOWN) dir = 2;
+    else if (vb & HOST_PAD_LEFT) dir = 3;
+    else if (vb & HOST_PAD_RIGHT) dir = 4;
+    if (g_vkb_just_opened) {
+        /* The button that opened the keyboard may still be held (for example
+           the A press that advanced the text box). Do not type or move on it;
+           only a fresh press after this poll counts. */
+        g_vkb_just_opened = 0;
+        g_vkb_prev_buttons = vb;
+        g_vkb_held_dir = dir;
+        if (dir) g_vkb_repeat_next_us = now + 380000ull;
+    }
+    if (dir != g_vkb_held_dir) {
+        g_vkb_held_dir = dir;
+        if (dir) {
+            vkb_move_cursor(dir);
+            g_vkb_repeat_next_us = now + 380000ull;
+        }
+    } else if (dir && now >= g_vkb_repeat_next_us) {
+        vkb_move_cursor(dir);
+        g_vkb_repeat_next_us = now + 110000ull;
+    }
+    uint32_t pressed = vb & ~g_vkb_prev_buttons;
+    g_vkb_prev_buttons = vb;
+    if (rs_edge) {
+        vkb_close("manual toggle");
+        return;
+    }
+    if (pressed & HOST_PAD_A) vkb_activate_key();
+    if (pressed & HOST_PAD_B) {
+        vkb_flash_action(VKB_ACT_DEL);
+        vkb_send_key(RETROK_BACKSPACE, 0);
+        host_log("vkb: backspace");
+    }
+    if (pressed & HOST_PAD_X) {
+        vkb_flash_index(vkb_find_space(g_vkb_page));
+        vkb_send_key(RETROK_SPACE, ' ');
+        host_log("vkb: space");
+    }
+    if (pressed & HOST_PAD_Y) {
+        vkb_flash_action(VKB_ACT_SHIFT);
+        vkb_toggle_shift();
+    }
+    if (pressed & HOST_PAD_START) {
+        vkb_flash_action(VKB_ACT_OK);
+        vkb_send_key(RETROK_RETURN, 0);
+        host_log("vkb: enter");
+        if (!g_vkb_text_mode) vkb_close("manual ok");
+    }
+    if (pressed & HOST_PAD_BACK) {
+        vkb_flash_action(VKB_ACT_ESC);
+        vkb_send_key(RETROK_ESCAPE, 0);
+        host_log("vkb: escape");
+        if (!g_vkb_text_mode) vkb_close("manual cancel");
+    }
+    if (pressed & HOST_PAD_LT) {
+        vkb_send_key(RETROK_LEFT, 0);
+        host_log("vkb: cursor left");
+    }
+    if (pressed & HOST_PAD_RT) {
+        vkb_send_key(RETROK_RIGHT, 0);
+        host_log("vkb: cursor right");
+    }
+}
+
+static void vkb_sync_render(void) {
+    int flash = -1;
+    if (g_vkb_open && g_vkb_flash_idx >= 0 && host_now_us() < g_vkb_flash_until_us) flash = g_vkb_flash_idx;
+    host_render_set_vkb(g_vkb_open, g_vkb_page, g_vkb_shift, g_vkb_cursor, flash);
+}
+
 static void input_poll_cb(void) {
     uint32_t b = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
@@ -458,8 +780,10 @@ static void input_poll_cb(void) {
         host_log("pad: host_pad_poll ok=%d", pad_ok);
         atomic_write_long(&g_pad_ok, pad_ok);
     }
+    int vkb_consumed = 0;
+    vkb_poll(b, lx, ly, pad_ok, &vkb_consumed);
     int start_down = pad_ok && (b & HOST_PAD_START);
-    if (start_down && !g_prev_start_phys) {
+    if (!vkb_consumed && start_down && !g_prev_start_phys) {
         g_show_fps = !g_show_fps;
         host_render_set_fps_visible(g_show_fps);
         host_log("hud: FPS counter %s", g_show_fps ? "on" : "off");
@@ -467,32 +791,34 @@ static void input_poll_cb(void) {
     g_prev_start_phys = start_down;
     InterlockedIncrement(&g_pad_polls);
     atomic_write_long64(&g_pad_last_poll_us, (LONG64)host_now_us());
-    g_axis_lx = lx;
-    g_axis_ly = ly;
-    g_axis_rx = rx;
-    g_axis_ry = ry;
+    g_axis_lx = vkb_consumed ? 0 : lx;
+    g_axis_ly = vkb_consumed ? 0 : ly;
+    g_axis_rx = vkb_consumed ? 0 : rx;
+    g_axis_ry = vkb_consumed ? 0 : ry;
 
     uint16_t m = 0;
-    if (b & HOST_PAD_B) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_B);
-    if (b & HOST_PAD_Y) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_Y);
-    if (b & HOST_PAD_BACK) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_SELECT);
-    if (b & HOST_PAD_START) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_START);
-    if (b & HOST_PAD_UP) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_UP);
-    if (b & HOST_PAD_DOWN) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
-    if (b & HOST_PAD_LEFT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
-    if (b & HOST_PAD_RIGHT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
-    if (b & HOST_PAD_A) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_A);
-    if (b & HOST_PAD_X) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_X);
-    if (b & HOST_PAD_LB) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_L);
-    if (b & HOST_PAD_RB) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_R);
-    if (b & HOST_PAD_LT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_L2);
-    if (b & HOST_PAD_RT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_R2);
-    if (b & HOST_PAD_LS) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_L3);
-    if (b & HOST_PAD_RS) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_R3);
-    if (ly > 16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_UP);
-    if (ly < -16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
-    if (lx < -16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
-    if (lx > 16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+    if (!vkb_consumed) {
+        if (b & HOST_PAD_B) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_B);
+        if (b & HOST_PAD_Y) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_Y);
+        if (b & HOST_PAD_BACK) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_SELECT);
+        if (b & HOST_PAD_START) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_START);
+        if (b & HOST_PAD_UP) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_UP);
+        if (b & HOST_PAD_DOWN) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
+        if (b & HOST_PAD_LEFT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
+        if (b & HOST_PAD_RIGHT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+        if (b & HOST_PAD_A) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_A);
+        if (b & HOST_PAD_X) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_X);
+        if (b & HOST_PAD_LB) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_L);
+        if (b & HOST_PAD_RB) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_R);
+        if (b & HOST_PAD_LT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_L2);
+        if (b & HOST_PAD_RT) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_R2);
+        if (b & HOST_PAD_LS) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_L3);
+        if (b & HOST_PAD_RS) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_R3);
+        if (ly > 16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_UP);
+        if (ly < -16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
+        if (lx < -16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
+        if (lx > 16000) m |= (uint16_t)(1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+    }
     uint16_t old_mask = (uint16_t)atomic_read_long(&g_joypad_mask);
     if (m != old_mask) {
         static int pad_mask_logs = 0;
@@ -723,6 +1049,11 @@ static bool env_cb(unsigned cmd, void* data) {
     case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
     case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
         return true;
+    case RPGMAKERXP_ENV_TEXT_INPUT_MODE: {
+        int active = (data && *(const bool*)data) ? 1 : 0;
+        vkb_core_text_mode(active);
+        return true;
+    }
     default: {
         static int unknown_logs = 0;
         static unsigned last_cmd = 0xFFFFFFFFu;
@@ -906,6 +1237,7 @@ static int run_session(void) {
     g_slow_present_logs = 0;
     g_core_log_count = 0;
     g_prev_start_phys = 0;
+    vkb_reset();
     host_render_set_fps_visible(g_show_fps);
     host_render_set_fps(-1.0f);
     memset(&g_hw, 0, sizeof g_hw);
@@ -1057,6 +1389,7 @@ static int run_session(void) {
         }
         set_phase(2);
         apply_pending_fbo();
+        vkb_sync_render();
         uint64_t draw_dt = 0, swap_dt = 0;
         int presented = 0;
         if (g_have_frame) {
@@ -1151,6 +1484,7 @@ static int run_session(void) {
 
     host_log("core: main loop ended (exit=%d shutdown=%d frames=%d)", host_should_exit(), g_core_shutdown, frames);
 
+    vkb_reset();
     host_set_key_callback(NULL);
     g_core_key_cb = NULL;
     if (g_hw_accepted && g_hw.context_destroy) {

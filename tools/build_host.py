@@ -85,7 +85,7 @@ def main() -> int:
     print(f"angle:     {angle}", flush=True)
 
     missing = [s for s in SOURCES if not (HOST / s).is_file()]
-    missing += [n for n in ("host.h", "libretro.h", "menu_font.h") if not (HOST / n).is_file()]
+    missing += [n for n in ("host.h", "libretro.h", "menu_font.h", "vkb.h") if not (HOST / n).is_file()]
     if missing:
         raise SystemExit("missing host sources: " + ", ".join(missing))
 

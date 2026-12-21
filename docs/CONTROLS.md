@@ -2,10 +2,11 @@
 
 This port runs **Pokemon Eternal Emerald Complete** (Pokémon Essentials v21.1, RPG Maker XP)
 on the **mkxp-z libretro core**. The Xbox controller map is applied with official mkxp-z
-core options, not with a Ruby script. Two small Ruby preload scripts adjust
+core options, not with a Ruby script. Three small Ruby preload scripts adjust
 compatibility and performance: `fixnum.rb` restores the `Fixnum`/`Bignum` constants
-and sets 60 fps; `perf.rb` adds a lazy fast path for the game's custom
-`TilemapRenderer`. The files are:
+and sets 60 fps; `inputfix.rb` fixes Symbol key names for RGSS1 extended key queries
+(Enter, Backspace, Esc and arrows); `perf.rb` adds a lazy fast path for the game's
+custom `TilemapRenderer`. The files are:
 
 | File | Purpose |
 | --- | --- |
@@ -13,6 +14,7 @@ and sets 60 fps; `perf.rb` adds a lazy fast path for the game's custom
 | `runtime/input_profile.json` | Machine-readable Xbox button to libretro joypad ID map, left-stick rule, and the full game action table. |
 | `runtime/game_overrides/mkxp.json` | Small, strict-JSON replacement for the game's `mkxp.json`; staged as `overrides\game\mkxp.json` and copied by the host over `LocalState\Game\mkxp.json` at startup (`deploy_xbox.py` sends it too). |
 | `runtime/preload/fixnum.rb` | Preload shim staged as `overrides\preload\fixnum.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload\fixnum.rb` at startup; aliases the removed Ruby 3.2+ constants `Fixnum` and `Bignum` to `Integer` and sets `Graphics.frame_rate = 60`. |
+| `runtime/preload/inputfix.rb` | Preload shim staged as `overrides\preload\inputfix.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload\inputfix.rb` at startup; in RGSS1/RGSS2 games it maps Symbol key names (`:RETURN`, `:BACKSPACE`, `:ESCAPE`, `:LEFT`, `:RIGHT` and 230+ other SDL scancode names) to numbers for `Input.pressex?`, `triggerex?`, `repeatex?`, `releaseex?`, `repeatcount` and `timeex?`. RGSS3 games are not changed. |
 | `runtime/preload/perf.rb` | Preload script staged as `overrides\preload\perf.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload\perf.rb` at startup; installs the lazy `TilemapRenderer` fast path on the first `Graphics.update`. |
 
 Source references below are from `white-axe/mkxp-z`, branch `libretro`, commit
@@ -39,10 +41,10 @@ USE = C; BACK = B; ACTION = A; JUMPUP = X; JUMPDOWN = Y; SPECIAL = Z; AUX1 = L; 
 | **LB** | `L` 10 | `L` 17 | `AUX1` | Cycles fast-forward: 1x → 1.5x → 2x → 1x (the Readme's "Q" key). `Delta Speed Up` uses `Input::AUX1`. |
 | **RB** | `R` 11 | `Y` 15 **and** `R` 18 | `JUMPDOWN` + `AUX2` | Jumps down one page in lists and storage boxes (changed from **L3**). `AUX2` keeps its default RB binding, so it also turns the next page in the Book System. |
 | **Menu / Start** | `START` 3 | `Alt` 23 | `ALT` | Toggles the launcher FPS counter (on by default). The button is also passed to the game as `Alt`, which Essentials leaves unused. |
-| **LT** | `L2` 12 | *none* | *none* | Disabled. `Input::CTRL` is unbound to prevent the title-screen save-delete combo and debug cheats. |
-| **RT** | `R2` 13 | *none* | *none* | Disabled. `Input::SHIFT` is only for debug recompile. |
+| **LT** | `L2` 12 | *none* | *none* | Disabled in normal play. `Input::CTRL` is unbound to prevent the title-screen save-delete combo and debug cheats. While the on-screen keyboard is open, sends the Left arrow key (text cursor left). |
+| **RT** | `R2` 13 | *none* | *none* | Disabled in normal play. `Input::SHIFT` is only for debug recompile. While the on-screen keyboard is open, sends the Right arrow key (text cursor right). |
 | **L3** | `L3` 14 | *none* | *none* | Unused after `JUMPDOWN` moved to RB. |
-| **R3** | `R3` 15 | *none* | *none* | Unused after `SPECIAL` moved to View. |
+| **R3** | `R3` 15 | *none* | *none* | Unused in normal play after `SPECIAL` moved to View. Opens or closes the on-screen keyboard. |
 | **Xbox / Guide** | not exposed to UWP | — | — | System button. |
 
 Notes:
@@ -62,6 +64,8 @@ Notes:
   `Input::DOWN`). It also gives debug shortcuts such as guaranteed capture and skipping
   encounters. Unbinding `CTRL` removes that risk.
 - **No gamepad soft reset.** F12 soft reset is intentionally not bound. See section 5.
+- **R3 controls the on-screen keyboard.** Text-entry screens open it automatically;
+  R3 toggles it by hand. See section 4 for the key layout.
 
 ### How the mapping reaches the game
 
@@ -115,6 +119,7 @@ are the supported remapping path in the libretro core.
 | `mkxp-z_scancode-6` | `button-13` | Keyboard fallback only: C key maps to `USE` (`Input::C`), an Essentials default. |
 | `mkxp-z_scancode-29` | `button-11` | Keyboard fallback only: Z key maps to `ACTION` (`Input::A`). The libretro default maps Z to `USE`, which matches newer RPG Maker versions but not Essentials v21.1, where Z is the Mega/Z-Move/Pause key in this game's Readme. |
 | `mkxp-z_preload-6669786e756d2e7262` | `enabled` | Enables the hosted preload script `fixnum.rb` (the suffix is the UTF-8 file name in hex). The core's default for user preload scripts is disabled, so this option is required. |
+| `mkxp-z_preload-696e7075746669782e7262` | `enabled` | Enables the hosted preload script `inputfix.rb` (UTF-8 file name in hex). |
 | `mkxp-z_preload-706572662e7262` | `enabled` | Enables the hosted preload script `perf.rb` (UTF-8 file name in hex). |
 
 All keys and values were checked against `src/core-options.h` (`RETROPAD_OPTIONS` and
@@ -164,21 +169,30 @@ Binding options:
   `mkxp-z_postload-<hex>` (hex is the UTF-8 file name). Values are `default`,
   `enabled`, `disabled`. The core enables only its built-in `kgl2_wrap.rb` and
   `win32_wrap.rb` preload scripts by default; user scripts need `enabled`.
-- This port ships two preload scripts, `fixnum.rb` and `perf.rb`. They are staged
-  in the app package as `overrides\preload\fixnum.rb` and
-  `overrides\preload\perf.rb`; at startup the host copies them to
-  `LocalState\System\mkxp-z\Scripts\Preload` before the core loads, so a fresh
-  install has both scripts. `deploy_xbox.py` uploads the same files for development
-  runs. The host's system directory is `LocalState\System`, so the sandbox paths
-  `/System/Scripts/Preload/fixnum.rb` and `/System/Scripts/Preload/perf.rb` map
-  there, and the two `mkxp-z_preload-*` options above enable them. `fixnum.rb` runs
-  before the game's own scripts and adds:
+- This port ships three preload scripts, `fixnum.rb`, `inputfix.rb` and `perf.rb`.
+  They are staged in the app package as `overrides\preload\fixnum.rb`,
+  `overrides\preload\inputfix.rb` and `overrides\preload\perf.rb`; at startup the
+  host copies them to `LocalState\System\mkxp-z\Scripts\Preload` before the core
+  loads, so a fresh install has all three scripts. `deploy_xbox.py` uploads the
+  same files for development runs. The host's system directory is
+  `LocalState\System`, so the sandbox paths `/System/Scripts/Preload/fixnum.rb`,
+  `/System/Scripts/Preload/inputfix.rb` and `/System/Scripts/Preload/perf.rb` map
+  there, and the three `mkxp-z_preload-*` options above enable them.
+
+  `fixnum.rb` runs before the game's own scripts and adds:
 
   ```ruby
   Fixnum = Integer unless defined?(Fixnum)
   Bignum = Integer unless defined?(Bignum)
   Graphics.frame_rate = 60
   ```
+
+  `inputfix.rb` also runs before the game scripts. In RGSS1/RGSS2 games (where
+  `Input::UP` is an Integer) it wraps `Input.pressex?`, `triggerex?`, `repeatex?`,
+  `releaseex?`, `repeatcount` and `timeex?` so Symbol key names are first mapped
+  to SDL scancode numbers; other arguments pass through unchanged. RGSS3 games,
+  where `Input::UP` is a Symbol and the native methods already resolve Symbols as
+  button codes, are not wrapped.
 
   `perf.rb` also loads before the game scripts, but it patches `TilemapRenderer`
   lazily on the first `Graphics.update`, after the game defines that class. The lazy
@@ -276,13 +290,59 @@ RTP and save placement in the core:
   `Scripts/Preload`, `Scripts/Postload`, and `RTP` under it. The host must create or
   allow writes to `LocalState\System` and `LocalState\Save`.
 
-## 4. Keyboard fallback (optional)
+## 4. On-screen keyboard and keyboard fallback
+
+### On-screen keyboard (text entry)
+
+Games that use `Input.text_input = true` and `Input.gets` (for example Pokémon
+Essentials `pbFreeText` / `pbEnterText` and `Window_TextEntry_Keyboard`) get an
+on-screen keyboard from the launcher. The core reports the text-input mode to the
+launcher through a private environment call, and the launcher draws the keyboard
+with OpenGL ES.
+
+- **Opening and closing.** The keyboard opens by itself when the game turns text
+  input on. It closes by itself when the game turns text input off (normally right
+  after OK or Cancel). **R3** opens and closes it at any time. When the keyboard is
+  closed by R3 during text entry, the game stays in text input mode and R3 opens it
+  again. In normal play R3 has no game function.
+- **Screen layout.** While the keyboard is open, the game view moves to the top 57%
+  of the window so the text field stays visible, and the keyboard fills the bottom.
+  The FPS counter stays in the top-left corner.
+- **Key layout.** Two pages share a 10-column grid. The letter page has
+  `QWERTYUIOP`, `ASDFGHJKL`, `SHIFT ZXCVBNM .`, and `123 SPACE DEL OK ESC`. The numbers
+  and symbols page has `1234567890`, `- _ = + ! ? . , : ;`, `@ # $ % & * ( ) / \`, and
+  `ABC SPACE DEL OK ESC`. The `123` / `ABC` key switches pages.
+- **Moving the highlight.** D-pad or left stick moves the highlight (up/down goes to
+  the nearest key in the next row; left/right wraps inside the row). Hold for auto
+  repeat. The selected key is gold; a key flashes green when it sends a character.
+- **Typing and editing.** **A** types the highlighted key. **B** sends Backspace.
+  **X** sends a space. **Y** switches between upper and lower case; Shift starts on
+  and lowers itself after the first letter unless you lock it with Y. **Start** sends
+  Enter (OK). **View** sends Escape (Cancel). **LT** and **RT** send the Left and
+  Right arrow keys for the text cursor. The on-screen `SHIFT`, `DEL`, `OK` and `ESC`
+  keys do the same things.
+- **Gamepad is masked.** While the keyboard is open, the game does not see the
+  controller buttons or sticks, so typing does not move the player or open menus.
+  The game still sees the keys the keyboard sends.
+- **Typed text is not logged.** The launcher log records only keyboard actions such
+  as `vkb: opened`, `vkb: type letter` and `vkb: closed`; it never writes the typed
+  characters, so passwords stay private.
+- **Symbol key names need `inputfix.rb`.** In the libretro core's sandbox, RGSS1
+  games that call `Input.triggerex?(:RETURN)` or `Input.triggerex?(:BACKSPACE)` with a
+  Symbol get `false`, because the sandbox resolves Symbol arguments only for RGSS3.
+  `inputfix.rb` (section above) maps those Symbol names to SDL scancode numbers
+  before calling the native methods. Without it, typed characters arrive but Enter,
+  Backspace, Esc and the arrow keys do nothing in Essentials.
+
+### USB keyboard fallback (optional)
 
 If the host forwards a USB keyboard through `RETRO_DEVICE_KEYBOARD`, the core's default
 scancode map already gives: arrow keys, Enter/Space = `USE`, Esc/X = `BACK`, left Shift =
 `ACTION`, A = `JUMPUP` (Following toggle), S = `JUMPDOWN`, D = `SPECIAL` (Ready Menu),
 Q = `AUX1` (fast-forward), W = `AUX2`. The port's two scancode overrides add the
 Essentials v21.1 defaults Z = `ACTION` (Mega/Z-Move/Pause) and C = `USE`.
+The host forwards USB keyboard key down/up events to the core; typed characters for
+text entry come from the on-screen keyboard above.
 
 The Readme keys therefore line up as: Z → Mega/Z-Move, Q → speed, D → Ready Menu,
 A → Following toggle, Enter → relearn prompt (move menu), X → leave.
@@ -343,3 +403,14 @@ buttons (A/B/X/Y, View, Y, LB, RB) work in the game. In the 1.0.17.0 test both
 preload files were deleted from `LocalState` before launch; the host copied them
 from the package and the game booted normally. The 60 fps setting, FPS counter
 toggle and tilemap fast path are covered in the README verification status.
+
+Verified on Xbox with package 1.0.18.0: the launcher loads all 15
+`core_options.json` overrides and copies `fixnum.rb`, `inputfix.rb` and `perf.rb`
+from the package. On the Pokémon Eternal Emerald name-entry screen the on-screen
+keyboard opened by itself, typed letters, a space and two Backspace presses reached
+the game, and Start (Enter) confirmed the name, closed the keyboard and moved the
+game to the intro. The `inputfix.rb` preload was verified with a temporary probe
+preload in the 1.0.17.x test packages (same core, shim and keyboard code; the probe
+was removed from the shipping package): for Enter, Backspace, Esc, Left and Right,
+`triggerex?` with the Symbol name returned true on the key edge (same as the
+integer scancode call), and `pressex?` returned true for both forms.

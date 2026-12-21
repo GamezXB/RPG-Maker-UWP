@@ -295,7 +295,9 @@ the original remains in the PC folder; `LocalState\Game` is a copy on the consol
 Start **RPG Maker XP UWP** from Dev Home or the Xbox apps list. If the game data is
 missing, the host shows a launcher/help screen with the expected folder layout instead
 of crashing. A small FPS counter is drawn in the top-left corner by default; press
-**Menu / Start** to toggle it. Controller mapping, fast-forward, and in-game shortcuts
+**Menu / Start** to toggle it. On text-entry screens (such as the player name
+screen) an on-screen keyboard opens by itself; press **R3** to open or close it by
+hand. Controller mapping, the keyboard layout, fast-forward, and in-game shortcuts
 are in [`CONTROLS.md`](CONTROLS.md).
 
 If the screen stays black, wait 10–20 seconds for the Ruby core to load the large

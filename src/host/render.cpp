@@ -12,6 +12,7 @@
 
 #include "host.h"
 #include "menu_font.h"
+#include "vkb.h"
 
 extern "C" int host_egl_is_es3(void);
 
@@ -50,6 +51,7 @@ GLuint g_pres_prog = 0;
 GLint g_pres_pos = -1, g_pres_uv = -1, g_pres_tex = -1;
 float g_fps_value = -1.0f;
 int g_show_fps = 1;
+int g_kb_visible = 0, g_kb_page = 0, g_kb_shift = 1, g_kb_cursor = 0, g_kb_flash = -1;
 unsigned int g_present_count = 0;
 
 /* UI (solid quads and font atlas text). */
@@ -248,6 +250,119 @@ void add_centered(const char* s, float cx, float y, float scale, float r, float 
 }
 
 void flush_ui_batch(Vtx* verts, int n, int use_tex);
+
+void draw_vkb_overlay(float top) {
+    if (!g_kb_visible || !g_ui_prog || !g_atlas_tex) return;
+    float W = (float)g_win_w, H = (float)g_win_h;
+    float unit = H / 1080.0f;
+    if (unit < 0.5f) unit = 0.5f;
+    if (top < 0.0f) top = 0.0f;
+    float panel_h = H - top;
+    if (panel_h < 20.0f) return;
+    g_nsolid = 0;
+    g_ntext = 0;
+
+    /* Panel background and accent lines. */
+    add_rect(0.0f, top, W, panel_h, 0.032f, 0.042f, 0.072f, 0.99f);
+    add_rect(0.0f, top, W, 4.0f * unit, 0.96f, 0.76f, 0.36f, 1.0f);
+    add_rect(0.0f, top + 4.0f * unit, W, 2.0f * unit, 0.20f, 0.26f, 0.40f, 1.0f);
+
+    /* Hint bar. */
+    static const char* HINT = "A TYPE   B DELETE   X SPACE   Y CASE   START OK   VIEW CANCEL";
+    float hint_h = panel_h * 0.105f;
+    float hint_scale = 0.92f * unit;
+    float hw = text_width(HINT, hint_scale);
+    float max_w = W * 0.94f;
+    if (hw > max_w) hint_scale *= max_w / hw;
+    float hint_y = top + 4.0f * unit + (hint_h - (float)MENU_FONT_H * hint_scale) * 0.5f;
+    add_centered(HINT, W * 0.5f, hint_y, hint_scale, 0.70f, 0.78f, 0.92f, 1.0f);
+
+    /* Key grid. */
+    int count = 0;
+    const VkbKey* keys = g_kb_page ? g_vkb_symbols : g_vkb_letters;
+    count = g_kb_page ? (int)(sizeof g_vkb_symbols / sizeof g_vkb_symbols[0])
+                      : (int)(sizeof g_vkb_letters / sizeof g_vkb_letters[0]);
+    float pad_x = W * 0.028f;
+    float gap = W * 0.006f;
+    float grid_x = pad_x;
+    float grid_w = W - 2.0f * pad_x;
+    float cell = (grid_w - 9.0f * gap) / 10.0f;
+    float rows_top = top + 4.0f * unit + hint_h;
+    float rows_bottom_pad = panel_h * 0.045f;
+    float rows_h = panel_h - (rows_top - top) - rows_bottom_pad;
+    float row_h = (rows_h - 3.0f * gap) / 4.0f;
+    if (cell < 4.0f || row_h < 4.0f) return;
+
+    for (int i = 0; i < count; i++) {
+        const VkbKey& k = keys[i];
+        float kx = grid_x + k.x * (cell + gap);
+        float kw = k.w * cell + (k.w - 1.0f) * gap;
+        float ky = rows_top + (float)k.row * (row_h + gap);
+        int selected = (i == g_kb_cursor);
+        int flashing = (i == g_kb_flash);
+        int is_ctrl = (k.action != VKB_ACT_LETTER && k.action != VKB_ACT_CHAR);
+        int shift_key = (k.action == VKB_ACT_SHIFT && g_kb_shift);
+        float br, bg, bb, fr, fg, fb, tr, tg, tb;
+        if (selected) {
+            br = 1.00f; bg = 0.86f; bb = 0.48f;
+            fr = 0.93f; fg = 0.66f; fb = 0.24f;
+            tr = 0.06f; tg = 0.07f; tb = 0.10f;
+        } else if (flashing) {
+            br = 0.72f; bg = 1.00f; bb = 0.78f;
+            fr = 0.24f; fg = 0.62f; fb = 0.42f;
+            tr = 0.95f; tg = 1.00f; tb = 0.96f;
+        } else if (shift_key) {
+            br = 0.96f; bg = 0.76f; bb = 0.36f;
+            fr = 0.34f; fg = 0.31f; fb = 0.24f;
+            tr = 1.00f; tg = 0.86f; tb = 0.52f;
+        } else if (is_ctrl) {
+            br = 0.25f; bg = 0.32f; bb = 0.48f;
+            fr = 0.13f; fg = 0.17f; fb = 0.28f;
+            tr = 0.88f; tg = 0.92f; tb = 1.00f;
+        } else {
+            br = 0.22f; bg = 0.29f; bb = 0.44f;
+            fr = 0.09f; fg = 0.13f; fb = 0.23f;
+            tr = 0.92f; tg = 0.95f; tb = 1.00f;
+        }
+        float bw = 2.5f * unit;
+        if (bw > row_h * 0.09f) bw = row_h * 0.09f;
+        add_rect(kx, ky, kw, row_h, br, bg, bb, 1.0f);
+        add_rect(kx + bw, ky + bw, kw - 2.0f * bw, row_h - 2.0f * bw, fr, fg, fb, 1.0f);
+
+        char label[8];
+        const char* text = NULL;
+        if (k.action == VKB_ACT_LETTER) {
+            char c = (char)k.ch;
+            if (g_kb_shift) c = (char)(c - 'a' + 'A');
+            label[0] = c;
+            label[1] = 0;
+            text = label;
+        } else {
+            text = k.label ? k.label : "";
+        }
+        if (!text[0]) continue;
+        float max_tw = kw - 4.0f * bw - 8.0f * unit;
+        float max_th = row_h - 4.0f * bw - 4.0f * unit;
+        float tw1 = text_width(text, 1.0f);
+        float scale = max_th / (float)MENU_FONT_H;
+        if (tw1 > 0.0f) {
+            float sw = max_tw / tw1;
+            if (sw < scale) scale = sw;
+        }
+        if (scale < 0.05f) scale = 0.05f;
+        float tx = kx + (kw - text_width(text, scale)) * 0.5f;
+        float ty = ky + (row_h - (float)MENU_FONT_H * scale) * 0.5f;
+        add_text(text, tx, ty, scale, tr, tg, tb, 1.0f);
+    }
+
+    glViewport(0, 0, g_win_w, g_win_h);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    flush_ui_batch(g_solid, g_nsolid, 0);
+    flush_ui_batch(g_text, g_ntext, 1);
+    glDisable(GL_BLEND);
+    glUseProgram(0);
+}
 
 void draw_fps_overlay(void) {
     if (!g_show_fps || !g_ui_prog || !g_atlas_tex) return;
@@ -455,6 +570,13 @@ extern "C" void host_render_upload_soft(const void* xrgb, int w, int h, int pitc
 
 extern "C" void host_render_set_fps(float fps) { g_fps_value = fps; }
 extern "C" void host_render_set_fps_visible(int visible) { g_show_fps = visible != 0; }
+extern "C" void host_render_set_vkb(int visible, int page, int shift, int cursor, int flash) {
+    g_kb_visible = visible != 0;
+    g_kb_page = page ? 1 : 0;
+    g_kb_shift = shift != 0;
+    g_kb_cursor = cursor;
+    g_kb_flash = flash;
+}
 
 extern "C" void host_render_present(int src_w, int src_h, int is_hw) {
     if (!g_ready) return;
@@ -485,17 +607,21 @@ extern "C" void host_render_present(int src_w, int src_h, int is_hw) {
     if (src_w <= 0 || src_h <= 0) { src_w = tex_w; src_h = tex_h; }
 
     /* Fit the source aspect ratio (512x384 = 4:3) into the window, as large as
-       possible (1440x1080 at 1080p, 1920x1440 at 1440p, 2880x2160 at 4K). */
+       possible (1440x1080 at 1080p, 1920x1440 at 1440p, 2880x2160 at 4K).
+       While the on-screen keyboard is open, the game moves to the top part of
+       the screen so the text field stays visible above the keys. */
+    float area_h = (float)g_win_h;
+    if (g_kb_visible) area_h = floorf((float)g_win_h * 0.57f);
     float fit = (float)g_win_w / (float)src_w;
-    float fy = (float)g_win_h / (float)src_h;
+    float fy = area_h / (float)src_h;
     if (fy < fit) fit = fy;
     float scale = fit;
     int dst_w = (int)((float)src_w * scale + 0.5f);
     int dst_h = (int)((float)src_h * scale + 0.5f);
     if (dst_w > g_win_w) dst_w = g_win_w;
-    if (dst_h > g_win_h) dst_h = g_win_h;
+    if (dst_h > (int)area_h) dst_h = (int)area_h;
     int dst_x = (g_win_w - dst_w) / 2;
-    int dst_y = (g_win_h - dst_h) / 2;
+    int dst_y = (int)((area_h - (float)dst_h) * 0.5f + 0.5f);
     if (dst_x < 0) dst_x = 0;
     if (dst_y < 0) dst_y = 0;
 
@@ -531,6 +657,7 @@ extern "C" void host_render_present(int src_w, int src_h, int is_hw) {
     glUseProgram(0);
 
     draw_fps_overlay();
+    if (g_kb_visible) draw_vkb_overlay(area_h);
 
     host_gl_swap();
 }
@@ -621,5 +748,10 @@ extern "C" void host_render_shutdown(void) {
     g_soft_w = g_soft_h = 0;
     g_win_w = g_win_h = 0;
     g_fps_value = -1.0f;
+    g_kb_visible = 0;
+    g_kb_page = 0;
+    g_kb_shift = 1;
+    g_kb_cursor = 0;
+    g_kb_flash = -1;
     g_ready = 0;
 }

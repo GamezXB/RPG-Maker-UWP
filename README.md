@@ -35,6 +35,7 @@ console.
 | `runtime/input_profile.json` | Machine-readable Xbox controller to libretro joypad map. |
 | `runtime/game_overrides/mkxp.json` | Small strict-JSON game config; staged as `overrides\game\mkxp.json` and copied by the host over `LocalState\Game\mkxp.json` at startup. |
 | `runtime/preload/fixnum.rb` | Ruby preload shim (`Fixnum`/`Bignum` → `Integer`) that also sets `Graphics.frame_rate = 60`; staged as `overrides\preload\fixnum.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload` at startup. |
+| `runtime/preload/inputfix.rb` | Ruby preload shim that maps RGSS1 Symbol key names (`:RETURN`, `:BACKSPACE`, `:ESCAPE`, `:LEFT`, `:RIGHT` and others) to the SDL scancode numbers the libretro core expects for `Input.triggerex?`, `Input.pressex?` and related methods; staged as `overrides\preload\inputfix.rb` and copied to `LocalState\System\mkxp-z\Scripts\Preload` at startup. |
 | `runtime/preload/perf.rb` | Ruby preload script with the lazy `TilemapRenderer` fast path; staged as `overrides\preload\perf.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload` at startup. |
 | `tools/build_host.py` | Builds `build/RPGMakerXP.exe` with llvm-mingw UWP clang and the ANGLE UWP headers/import libraries. |
 | `tools/pack_uwp.py` | Stages `build/layout`, adds the supplied core DLL and ANGLE runtime DLLs, generates icons, packs and signs `build/RPGMakerXPUWP_<version>_x64.appx`. |
@@ -69,10 +70,25 @@ console.
   `RETRO_ENVIRONMENT_GET_VARIABLE`. Twelve overrides set RGSS1, sub-image fix,
   native framebuffer blitting (`mkxp-z_enableBlitting`), audio, 16 SE sources,
   in-memory fonts, and remap Y→RB, Z→View, SHIFT/CTRL off, C→USE and Z→ACTION on a
-  keyboard. The other two enable the preload scripts: `fixnum.rb` aliases the removed
-  Ruby `Fixnum`/`Bignum` constants to `Integer` (the game's old plugins need this
-  under Ruby 3.3) and sets `Graphics.frame_rate = 60` (RGSS1 defaults to 40 fps);
-  `perf.rb` installs the tilemap fast path on the first `Graphics.update`.
+  keyboard. The other three enable the preload scripts: `fixnum.rb` aliases the
+  removed Ruby `Fixnum`/`Bignum` constants to `Integer` (the game's old plugins need
+  this under Ruby 3.3) and sets `Graphics.frame_rate = 60` (RGSS1 defaults to 40 fps);
+  `inputfix.rb` makes RGSS1 Symbol key names work with `Input.triggerex?` and the
+  other extended key queries (the libretro sandbox resolves Symbol arguments only
+  for RGSS3); `perf.rb` installs the tilemap fast path on the first
+  `Graphics.update`.
+- **On-screen keyboard**: when a game turns on text input (`Input.text_input = true`,
+  for example on a name-entry screen), the launcher opens an on-screen keyboard
+  automatically. The game view moves to the top 57% of the window and the keys fill
+  the bottom. Press **R3** to open or close the keyboard at any time. While it is
+  open the gamepad is masked from the game: D-pad or left stick moves the highlight,
+  **A** types the selected key, **B** deletes, **X** types a space, **Y** changes
+  case, **Start** sends Enter/OK, **View** sends Esc/Cancel, and **LT / RT** send the
+  Left / Right arrow keys for the text cursor. The `123` and `ABC` keys switch between
+  the letter page and the numbers and symbols page. Shift starts on and lowers after
+  the first letter unless you lock it with **Y**. The keyboard closes by itself when
+  the game turns text input off. The core change that reports text input to the
+  launcher is a local patch to the ignored mkxp-z source tree (`third_party/mkxp-z`).
 - **Tilemap fast path**: `perf.rb` loads before the game scripts, then patches
   `TilemapRenderer` after the game defines it. Idle, scroll, autotile and shift
   frames use a Ruby fast path; map, data, tone, color, viewport, bridge and zoom
@@ -174,7 +190,11 @@ described in `docs/INSTALL_XBOX.md`.
 | LB | Cycle fast-forward 1× → 1.5× → 2× (AUX1) |
 | RB | Page down (JUMPDOWN) + next page (AUX2) |
 | Menu / Start | Toggle the launcher FPS counter (also sent as `Alt`, unused by Essentials) |
-| LT / RT | Unbound (CTRL/SHIFT disabled for safety) |
+| LT / RT | Unbound in normal play (CTRL/SHIFT disabled for safety); with the on-screen keyboard open they move the text cursor left/right |
+| R3 (right stick click) | Open or close the on-screen keyboard; unused in normal play |
+
+On text-entry screens (such as the player name screen) the on-screen keyboard opens
+by itself. The key layout and buttons are in `docs/CONTROLS.md` section 4.
 
 No soft reset shortcut is provided: the game's Readme warns that soft reset can break
 the Pokémon World Tournament. Close and relaunch the app to restart. Full details are
@@ -193,7 +213,38 @@ The `build/shots/...` screenshots and logs named below are from the local test
 console and are not included in this repository (`build/` is ignored). The tests
 used a UWP-target mkxp-z core DLL and ANGLE files supplied outside this repository.
 
-Tested on 2026-12-21 on an Xbox Series S (OS 10.0.26100.9691), package
+Tested on 2026-12-21 on an Xbox Series S (OS 10.0.26100.9691) with package
+`RPGMakerXPUWP_1.0.18.0_x64__zb34ax5fk9btt` installed over the previous version
+(`LocalState`, saves and game data kept):
+
+- **Virtual keyboard**: the launcher applied all 15 `core_options.json` overrides
+  and copied `fixnum.rb`, `inputfix.rb` and `perf.rb` from the package at startup.
+  On the Pokémon Eternal Emerald name-entry screen ("Your name?") the keyboard
+  opened by itself: the log shows `vkb: core text input on` and `vkb: opened (text
+  input)`. With the real Xbox controller, typed letters, a space, two Backspace
+  presses and more letters all reached the game; Start (Enter) sent OK, the log
+  shows `vkb: enter`, then the game turned text input off (`vkb: core text input
+  off`, `vkb: closed (text input off)`) and continued to the intro. A screenshot
+  shows the game view moved to the top of the screen, the full letter keyboard in
+  the bottom panel, the selected key highlight, the shift key, and the FPS label.
+  Earlier test packages on the same console (1.0.17.x, same keyboard code) logged
+  the page switch (`vkb: page symbols`), case toggle, Esc/Cancel, LT/RT cursor
+  left/right, and R3 manual open/close; the keyboard never logged typed
+  characters.
+- **Special keys**: a temporary probe preload in the 1.0.17.x test packages
+  (removed from the shipping package) measured `Input.triggerex?` on the key edge
+  with `inputfix.rb` loaded. For
+  Enter, Esc, Backspace, Left and Right, the Symbol-name call and the integer
+  scancode call both returned true, and `Input.pressex?` returned true for both
+  forms on all five keys. Without `inputfix.rb`, the Symbol form returned false
+  while the raw scancode state and integer form were already correct.
+- **Final package log**: no `core[ERR]`, `core[WARN]`, exception or crash lines.
+  Steady 5 s windows held 59.4–60.0 fps (about 300 new / 300 presented frames).
+  Boot, intro and scene changes dipped to 25–58 fps, with `slow: retro_run` lines
+  up to about 1.1 s plus the 5.7 s first-frame core start, as in the 1.0.17.0
+  baseline.
+
+Tested on 2026-12-21 on the same console with package
 `RPGMakerXPUWP_1.0.17.0_x64__zb34ax5fk9btt`, game data in `LocalState\Game`:
 
 - **Performance update**: Device Portal update kept `LocalState` (game files,
@@ -250,6 +301,11 @@ Tested on 2026-12-21 on an Xbox Series S (OS 10.0.26100.9691), package
 
 - Saving, loading, battles, long play sessions, suspend/resume, USB game loading,
   and other fan games are not tested on the console.
+- The on-screen keyboard was tested on Pokémon Eternal Emerald Complete only.
+  Pokémon Solar Eclipse (Essentials v19.1) was not available on the console for a
+  launch test. Its text entry uses the same `Input.text_input`, `Input.gets` and
+  `Input.triggerex?(:RETURN / :BACKSPACE / :ESCAPE / :LEFT / :RIGHT)` pattern that
+  the core patch and `inputfix.rb` handle.
 - Audio output was not heard or recorded; only XAudio2 initialization and the
   absence of audio errors in the log are verified.
 - The core logs a harmless Essentials version warning (`c9378cf` expected,
