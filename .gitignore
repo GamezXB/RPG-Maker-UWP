@@ -1,0 +1,18 @@
+# Build outputs
+/build/
+
+# Local signing key
+/signing/
+
+# Local-only engine files and helpers. They stay on this PC for local builds
+# but are not part of the public launcher repository.
+/third_party/
+/_cache/
+/tools/build_core.py
+/tools/audit_game.py
+/docs/CORE_BUILD.md
+/docs/GAME_COMPAT.md
+
+# Python bytecode
+__pycache__/
+*.pyc

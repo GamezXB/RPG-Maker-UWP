@@ -1,0 +1,147 @@
+{
+  "core_options_file": "core_options.json",
+  "libretro_device": "joypad",
+  "libretro_joypad_ids": {
+    "B": 0,
+    "Y": 1,
+    "SELECT": 2,
+    "START": 3,
+    "UP": 4,
+    "DOWN": 5,
+    "LEFT": 6,
+    "RIGHT": 7,
+    "A": 8,
+    "X": 9,
+    "L": 10,
+    "R": 11,
+    "L2": 12,
+    "R2": 13,
+    "L3": 14,
+    "R3": 15
+  },
+  "xbox_to_libretro_id": {
+    "A": 8,
+    "B": 0,
+    "X": 9,
+    "Y": 1,
+    "Back": 2,
+    "Start": 3,
+    "Up": 4,
+    "Down": 5,
+    "Left": 6,
+    "Right": 7,
+    "LB": 10,
+    "RB": 11,
+    "LT": 12,
+    "RT": 13,
+    "LS": 14,
+    "RS": 15
+  },
+  "xbox_aliases": {
+    "View": "Back",
+    "Menu": "Start",
+    "DpadUp": "Up",
+    "DpadDown": "Down",
+    "DpadLeft": "Left",
+    "DpadRight": "Right",
+    "L3": "LS",
+    "R3": "RS"
+  },
+  "left_stick_to_dpad": {
+    "enabled": true,
+    "deadzone": 0.5
+  },
+  "bindings": [
+    {
+      "xbox": "D-pad / left stick",
+      "libretro": "UP/DOWN/LEFT/RIGHT",
+      "rgss": "UP/DOWN/LEFT/RIGHT",
+      "essentials": "UP/DOWN/LEFT/RIGHT",
+      "action": "Move and navigate menus"
+    },
+    {
+      "xbox": "A",
+      "libretro": "A",
+      "rgss": "C",
+      "essentials": "USE",
+      "action": "Confirm, talk, advance text, interact"
+    },
+    {
+      "xbox": "B",
+      "libretro": "B",
+      "rgss": "B",
+      "essentials": "BACK",
+      "action": "Cancel, back, leave; hold while moving to change run/walk"
+    },
+    {
+      "xbox": "X",
+      "libretro": "X",
+      "rgss": "A",
+      "essentials": "ACTION",
+      "action": "Pause menu; in battle Mega Evolution / Z-Moves"
+    },
+    {
+      "xbox": "Y",
+      "libretro": "Y",
+      "rgss": "X",
+      "essentials": "JUMPUP",
+      "action": "Toggle Following Pokemon; page up in lists"
+    },
+    {
+      "xbox": "View",
+      "libretro": "SELECT",
+      "rgss": "Z",
+      "essentials": "SPECIAL",
+      "action": "Ready menu for registered item and field moves"
+    },
+    {
+      "xbox": "LB",
+      "libretro": "L",
+      "rgss": "L",
+      "essentials": "AUX1",
+      "action": "Cycle fast-forward: 1x, 1.5x, 2x"
+    },
+    {
+      "xbox": "RB",
+      "libretro": "R",
+      "rgss": "Y and R",
+      "essentials": "JUMPDOWN and AUX2",
+      "action": "Page down in lists; next page in Book System"
+    },
+    {
+      "xbox": "Menu",
+      "libretro": "START",
+      "rgss": "ALT",
+      "essentials": "ALT",
+      "action": "Unused by Essentials; host may reserve it"
+    },
+    {
+      "xbox": "LT",
+      "libretro": "L2",
+      "rgss": "none",
+      "essentials": "none",
+      "action": "Disabled (CTRL unbound to prevent save-delete combo)"
+    },
+    {
+      "xbox": "RT",
+      "libretro": "R2",
+      "rgss": "none",
+      "essentials": "none",
+      "action": "Disabled (SHIFT unbound; debug only)"
+    },
+    {
+      "xbox": "L3",
+      "libretro": "L3",
+      "rgss": "none",
+      "essentials": "none",
+      "action": "Unused after moving JUMPDOWN to RB"
+    },
+    {
+      "xbox": "R3",
+      "libretro": "R3",
+      "rgss": "none",
+      "essentials": "none",
+      "action": "Unused after moving SPECIAL to View"
+    }
+  ]
+}

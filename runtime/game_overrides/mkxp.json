@@ -1,0 +1,10 @@
+{
+  "windowTitle": "Pokemon Eternal Emerald",
+  "rgssVersion": 1,
+  "defScreenW": 512,
+  "defScreenH": 384,
+  "pathCache": true,
+  "subImageFix": true,
+  "midiSoundFont": "soundfont.sf2",
+  "SESourceCount": 16
+}
