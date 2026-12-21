@@ -171,7 +171,11 @@ extern "C" void WINAPI AddVectoredExceptionHandler(unsigned long First, LONG(CAL
 
 static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
     DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
-    if (code == 0x40010006u || code == 0x4001000au || code == 0x406d1388u || code == 0xE0434352u)
+    /* Skip debug prints, managed exceptions, and C++ exceptions that the runtime
+       throws and handles itself during WinRT startup. Unhandled C++ exceptions
+       still reach unhandled_filter and are logged as UNHANDLED. */
+    if (code == 0x40010006u || code == 0x4001000au || code == 0x406d1388u ||
+        code == 0xE0434352u || code == 0xE06D7363u)
         return EXCEPTION_CONTINUE_SEARCH;
     if (ep && ep->ExceptionRecord && ep->ContextRecord) {
         log_exception(ep, "CRASH");
@@ -266,6 +270,7 @@ static EGLSurface g_egl_surface = EGL_NO_SURFACE;
 static EGLContext g_egl_context = EGL_NO_CONTEXT;
 static EGLConfig g_egl_config = NULL;
 static int g_egl_es3 = 0;
+static uint64_t g_last_swap_us = 0;
 
 static int dir_exists(const char* p) {
     if (!p || !*p) return 0;
@@ -537,8 +542,14 @@ extern "C" int host_gl_make_current(void) {
 
 extern "C" int host_gl_swap(void) {
     if (g_egl_display == EGL_NO_DISPLAY || g_egl_surface == EGL_NO_SURFACE) return -1;
-    return eglSwapBuffers(g_egl_display, g_egl_surface) ? 0 : -1;
+    uint64_t t0 = log_time_us();
+    int r = eglSwapBuffers(g_egl_display, g_egl_surface) ? 0 : -1;
+    uint64_t t1 = log_time_us();
+    g_last_swap_us = t1 > t0 ? t1 - t0 : 0;
+    return r;
 }
+
+extern "C" uint64_t host_gl_swap_last_us(void) { return g_last_swap_us; }
 
 /* ------------------------------------------------------------------ gamepad */
 
@@ -576,54 +587,70 @@ static int32_t pad_unit(double v) {
     return (int32_t)(s >= 0 ? s + 0.5 : s - 0.5);
 }
 
+static WGI::IGamepad* g_cached_pad = NULL;
+static uint64_t g_pad_next_enum_us = 0;
+static unsigned int g_pad_last_count = 0xffffffffu;
+static HRESULT g_pad_last_read_hr = S_OK;
+
 extern "C" int host_pad_poll(uint32_t* buttons, int32_t* lx, int32_t* ly, int32_t* rx, int32_t* ry) {
     if (buttons) *buttons = 0;
     if (lx) *lx = 0;
     if (ly) *ly = 0;
     if (rx) *rx = 0;
     if (ry) *ry = 0;
-    AcquireSRWLockExclusive(&g_pad_lock);
-    pad_watch_locked();
     WGI::IGamepadStatics* st = g_pad_statics;
-    if (st) st->AddRef();
-    ReleaseSRWLockExclusive(&g_pad_lock);
+    if (!st) {
+        AcquireSRWLockExclusive(&g_pad_lock);
+        pad_watch_locked();
+        st = g_pad_statics;
+        ReleaseSRWLockExclusive(&g_pad_lock);
+    }
     if (!st) return 0;
 
-    __FIVectorView_1_Windows__CGaming__CInput__CGamepad* list = NULL;
-    unsigned int count = 0;
-    static unsigned int last_count = 0xffffffffu;
-    HRESULT list_hr = st->get_Gamepads(&list);
-    if (FAILED(list_hr) || !list) {
-        if (last_count != 0xfffffffeu) { host_log("pad: get_Gamepads failed hr=0x%08lx", (unsigned long)list_hr); last_count = 0xfffffffeu; }
-        st->Release();
-        return 0;
+    /* Re-enumerate at most once per second (or when the pad is lost). Reusing
+       the Gamepad object avoids allocating a vector and COM calls every frame. */
+    uint64_t now = log_time_us();
+    if (!g_cached_pad || now >= g_pad_next_enum_us) {
+        if (g_cached_pad) { g_cached_pad->Release(); g_cached_pad = NULL; }
+        __FIVectorView_1_Windows__CGaming__CInput__CGamepad* list = NULL;
+        unsigned int count = 0;
+        HRESULT list_hr = st->get_Gamepads(&list);
+        if (FAILED(list_hr) || !list) {
+            if (g_pad_last_count != 0xfffffffeu) {
+                host_log("pad: get_Gamepads failed hr=0x%08lx", (unsigned long)list_hr);
+                g_pad_last_count = 0xfffffffeu;
+            }
+        } else {
+            HRESULT size_hr = list->get_Size(&count);
+            if (FAILED(size_hr) || count == 0) {
+                if (g_pad_last_count != 0u) {
+                    host_log("pad: gamepads=%u size_hr=0x%08lx", count, (unsigned long)size_hr);
+                    g_pad_last_count = 0u;
+                }
+            } else {
+                if (count != g_pad_last_count) { host_log("pad: gamepads=%u", count); g_pad_last_count = count; }
+                WGI::IGamepad* pad = NULL;
+                if (SUCCEEDED(list->GetAt(0, &pad)) && pad) g_cached_pad = pad;
+            }
+            list->Release();
+        }
+        g_pad_next_enum_us = now + 1000000ull;
     }
-    HRESULT size_hr = list->get_Size(&count);
-    if (FAILED(size_hr) || count == 0) {
-        if (last_count != 0u) { host_log("pad: gamepads=%u size_hr=0x%08lx", count, (unsigned long)size_hr); last_count = 0u; }
-        list->Release();
-        st->Release();
-        return 0;
-    }
-    if (count != last_count) { host_log("pad: gamepads=%u", count); last_count = count; }
-    WGI::IGamepad* pad = NULL;
-    if (FAILED(list->GetAt(0, &pad)) || !pad) {
-        list->Release();
-        st->Release();
-        return 0;
-    }
+    if (!g_cached_pad) return 0;
+
     WGI::GamepadReading r;
     memset(&r, 0, sizeof r);
-    HRESULT hr = pad->GetCurrentReading(&r);
-    static HRESULT last_read_hr = S_OK;
-    if (FAILED(hr) != FAILED(last_read_hr)) {
+    HRESULT hr = g_cached_pad->GetCurrentReading(&r);
+    if (FAILED(hr) != FAILED(g_pad_last_read_hr)) {
         host_log("pad: GetCurrentReading hr=0x%08lx", (unsigned long)hr);
-        last_read_hr = hr;
+        g_pad_last_read_hr = hr;
     }
-    pad->Release();
-    list->Release();
-    st->Release();
-    if (FAILED(hr)) return 0;
+    if (FAILED(hr)) {
+        g_cached_pad->Release();
+        g_cached_pad = NULL;
+        g_pad_next_enum_us = 0;
+        return 0;
+    }
 
     uint32_t wb = (uint32_t)r.Buttons;
     uint32_t b = 0;
@@ -689,14 +716,21 @@ static const KeyMap g_keys[] = {
 
 static host_key_callback_t g_key_cb = NULL;
 static unsigned char g_key_prev[sizeof g_keys / sizeof g_keys[0]];
+static uint64_t g_key_last_poll_us = 0;
 
 extern "C" void host_set_key_callback(host_key_callback_t cb) {
     g_key_cb = cb;
+    g_key_last_poll_us = 0;
     memset(g_key_prev, 0, sizeof g_key_prev);
 }
 
 extern "C" void host_poll_keyboard(void) {
     if (!g_window || !g_key_cb) return;
+    /* Keyboard input is an optional fallback. Poll at 20 Hz instead of issuing
+       ~70 CoreWindow COM calls on every 60 Hz frame. */
+    uint64_t now = log_time_us();
+    if (g_key_last_poll_us && now >= g_key_last_poll_us && now - g_key_last_poll_us < 50000ull) return;
+    g_key_last_poll_us = now;
     for (unsigned i = 0; i < (unsigned)(sizeof g_keys / sizeof g_keys[0]); i++) {
         CoreVirtualKeyStates st = CoreVirtualKeyStates_None;
         HRESULT hr = g_window->GetKeyState((WSY::VirtualKey)g_keys[i].vk, &st);

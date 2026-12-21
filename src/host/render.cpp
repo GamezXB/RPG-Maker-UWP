@@ -48,6 +48,9 @@ size_t g_soft_scratch_cap = 0;
 /* Presenter. */
 GLuint g_pres_prog = 0;
 GLint g_pres_pos = -1, g_pres_uv = -1, g_pres_tex = -1;
+float g_fps_value = -1.0f;
+int g_show_fps = 1;
+unsigned int g_present_count = 0;
 
 /* UI (solid quads and font atlas text). */
 GLuint g_ui_prog = 0, g_atlas_tex = 0;
@@ -244,6 +247,40 @@ void add_centered(const char* s, float cx, float y, float scale, float r, float 
     add_text(s, cx - text_width(s, scale) * 0.5f, y, scale, r, gr, b, a);
 }
 
+void flush_ui_batch(Vtx* verts, int n, int use_tex);
+
+void draw_fps_overlay(void) {
+    if (!g_show_fps || !g_ui_prog || !g_atlas_tex) return;
+    char text[32];
+    if (g_fps_value >= 0.5f) snprintf(text, sizeof text, "%.1f FPS", g_fps_value);
+    else snprintf(text, sizeof text, "-- FPS");
+    float unit = (float)g_win_h / 1080.0f;
+    if (unit < 0.5f) unit = 0.5f;
+    float scale = 1.05f * unit;
+    float pad_x = 12.0f * unit;
+    float pad_y = 7.0f * unit;
+    float margin = 28.0f * unit;
+    float tw = text_width(text, scale);
+    float th = (float)MENU_FONT_H * scale;
+    float bx = margin, by = margin;
+    if (bx + tw + pad_x * 2.0f > (float)g_win_w) bx = 0.0f;
+    if (by + th + pad_y * 2.0f > (float)g_win_h) by = 0.0f;
+    float fr = 0.86f, fg = 0.90f, fb = 0.95f;
+    if (g_fps_value >= 55.0f) { fr = 0.55f; fg = 1.00f; fb = 0.62f; }
+    else if (g_fps_value >= 45.0f) { fr = 1.00f; fg = 0.88f; fb = 0.40f; }
+    else if (g_fps_value >= 0.5f) { fr = 1.00f; fg = 0.48f; fb = 0.42f; }
+    g_nsolid = 0;
+    g_ntext = 0;
+    add_rect(bx, by, tw + pad_x * 2.0f, th + pad_y * 2.0f, 0.0f, 0.0f, 0.0f, 0.58f);
+    add_text(text, bx + pad_x, by + pad_y, scale, fr, fg, fb, 1.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    flush_ui_batch(g_solid, g_nsolid, 0);
+    flush_ui_batch(g_text, g_ntext, 1);
+    glDisable(GL_BLEND);
+    glUseProgram(0);
+}
+
 void flush_ui_batch(Vtx* verts, int n, int use_tex) {
     if (n <= 0 || !g_ui_prog) return;
     glUseProgram(g_ui_prog);
@@ -296,8 +333,10 @@ extern "C" int host_render_resize_fbo(int w, int h) {
     destroy_fbo();
     glGenTextures(1, &g_fbo_tex);
     glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    /* Host presentation samples this texture with bilinear filtering. FBO
+       rendering does not use the sampler state, so set it once here. */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -403,8 +442,8 @@ extern "C" void host_render_upload_soft(const void* xrgb, int w, int h, int pitc
     if (!g_soft_tex) {
         glGenTextures(1, &g_soft_tex);
         glBindTexture(GL_TEXTURE_2D, g_soft_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
@@ -414,9 +453,13 @@ extern "C" void host_render_upload_soft(const void* xrgb, int w, int h, int pitc
     g_soft_h = h;
 }
 
+extern "C" void host_render_set_fps(float fps) { g_fps_value = fps; }
+extern "C" void host_render_set_fps_visible(int visible) { g_show_fps = visible != 0; }
+
 extern "C" void host_render_present(int src_w, int src_h, int is_hw) {
     if (!g_ready) return;
-    query_window_size();
+    /* Window size is fixed in practice; refresh it about twice per second. */
+    if ((g_present_count++ & 127u) == 0u) query_window_size();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, g_win_w, g_win_h);
     glDisable(GL_SCISSOR_TEST);
@@ -477,8 +520,6 @@ extern "C" void host_render_present(int src_w, int src_h, int is_hw) {
     glUseProgram(g_pres_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glUniform1i(g_pres_tex, 0);
     glEnableVertexAttribArray((GLuint)g_pres_pos);
     glEnableVertexAttribArray((GLuint)g_pres_uv);
@@ -488,6 +529,8 @@ extern "C" void host_render_present(int src_w, int src_h, int is_hw) {
     glDisableVertexAttribArray((GLuint)g_pres_pos);
     glDisableVertexAttribArray((GLuint)g_pres_uv);
     glUseProgram(0);
+
+    draw_fps_overlay();
 
     host_gl_swap();
 }
@@ -577,5 +620,6 @@ extern "C" void host_render_shutdown(void) {
     g_soft_scratch_cap = 0;
     g_soft_w = g_soft_h = 0;
     g_win_w = g_win_h = 0;
+    g_fps_value = -1.0f;
     g_ready = 0;
 }

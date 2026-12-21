@@ -33,8 +33,9 @@ console.
 | `src/host/` | UWP C++ launcher: `IFrameworkView`, ANGLE presenter, XAudio2 audio, libretro VFS, gamepad/keyboard input, error screens, logs. |
 | `runtime/core_options.json` | Flat `"mkxp-z_*": "value"` overrides loaded by the launcher from the package root. |
 | `runtime/input_profile.json` | Machine-readable Xbox controller to libretro joypad map. |
-| `runtime/game_overrides/mkxp.json` | Small strict-JSON game config uploaded over `LocalState\Game\mkxp.json`. |
-| `runtime/preload/fixnum.rb` | Ruby preload shim (`Fixnum`/`Bignum` → `Integer`) uploaded to the console. |
+| `runtime/game_overrides/mkxp.json` | Small strict-JSON game config; staged as `overrides\game\mkxp.json` and copied by the host over `LocalState\Game\mkxp.json` at startup. |
+| `runtime/preload/fixnum.rb` | Ruby preload shim (`Fixnum`/`Bignum` → `Integer`) that also sets `Graphics.frame_rate = 60`; staged as `overrides\preload\fixnum.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload` at startup. |
+| `runtime/preload/perf.rb` | Ruby preload script with the lazy `TilemapRenderer` fast path; staged as `overrides\preload\perf.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload` at startup. |
 | `tools/build_host.py` | Builds `build/RPGMakerXP.exe` with llvm-mingw UWP clang and the ANGLE UWP headers/import libraries. |
 | `tools/pack_uwp.py` | Stages `build/layout`, adds the supplied core DLL and ANGLE runtime DLLs, generates icons, packs and signs `build/RPGMakerXPUWP_<version>_x64.appx`. |
 | `tools/deploy_xbox.py`, `tools/devportal.py` | Xbox Device Portal client: install package, resumable game upload, launch, screenshot, log download. |
@@ -59,13 +60,30 @@ console.
   drives `D:`–`Z:`), `LocalState\Save` holds saves, `LocalState\System` is the libretro
   system directory, and `LocalState\rpgmakerxp.log` holds the launcher/core log. The
   launcher provides a libretro VFS v4 interface.
+- **Overrides**: the package carries `overrides\game\mkxp.json` and
+  `overrides\preload\*.rb`. At startup the host copies them into `LocalState\Game`
+  and `LocalState\System\mkxp-z\Scripts\Preload` before the core loads, so a fresh
+  install works without `deploy_xbox.py`. The deploy tool sends the same files.
 - **Options and input**: at startup the launcher loads `core_options.json` beside the
   executable (with built-in fallbacks) and returns those values from
-  `RETRO_ENVIRONMENT_GET_VARIABLE`. Eleven overrides set RGSS1, sub-image fix, audio,
-  16 SE sources, in-memory fonts, and remap Y→RB, Z→View, SHIFT/CTRL off, C→USE and
-  Z→ACTION on a keyboard. The 12th override enables `runtime/preload/fixnum.rb`,
-  which aliases the removed Ruby `Fixnum`/`Bignum` constants to `Integer`; the game's
-  old plugins need it under Ruby 3.3.
+  `RETRO_ENVIRONMENT_GET_VARIABLE`. Twelve overrides set RGSS1, sub-image fix,
+  native framebuffer blitting (`mkxp-z_enableBlitting`), audio, 16 SE sources,
+  in-memory fonts, and remap Y→RB, Z→View, SHIFT/CTRL off, C→USE and Z→ACTION on a
+  keyboard. The other two enable the preload scripts: `fixnum.rb` aliases the removed
+  Ruby `Fixnum`/`Bignum` constants to `Integer` (the game's old plugins need this
+  under Ruby 3.3) and sets `Graphics.frame_rate = 60` (RGSS1 defaults to 40 fps);
+  `perf.rb` installs the tilemap fast path on the first `Graphics.update`.
+- **Tilemap fast path**: `perf.rb` loads before the game scripts, then patches
+  `TilemapRenderer` after the game defines it. Idle, scroll, autotile and shift
+  frames use a Ruby fast path; map, data, tone, color, viewport, bridge and zoom
+  changes call the original renderer update. The game's `Main` script uses its own
+  top-level loop and never calls `rgss_main`, so the core's postload scripts never
+  run for this game.
+- **Frame pacing and FPS counter**: the launcher paces the core at 60 fps with a
+  high-resolution waitable timer and a short spin wait. A small FPS label is drawn in
+  the top-left pillarbox (green at 55 fps or more, yellow from 45 to under 55, red
+  below 45). Press **Menu / Start** to toggle it. The label counts new frames from the
+  core, not repeated presents.
 
 ## Xbox Developer Mode limits
 
@@ -133,10 +151,10 @@ python tools/deploy_xbox.py --host <xbox-ip> --user <user> --password <password>
 ```
 
 `pack_uwp.py` stages `build\layout` with `RPGMakerXP.exe`, `cores\mkxp-z_libretro.dll`,
-`core_options.json`, `input_profile.json`, `libEGL.dll`, `libGLESv2.dll`,
-`AppxManifest.xml`, generated `Assets\*.png`, a short `README.txt`, and a
-`cores\mkxp-z_libretro.info` marker. Use `--skip-core` only for a packing smoke test;
-that package cannot run the game.
+`core_options.json`, `input_profile.json`, `overrides\game\mkxp.json`,
+`overrides\preload\*.rb`, `libEGL.dll`, `libGLESv2.dll`, `AppxManifest.xml`, generated
+`Assets\*.png`, a short `README.txt`, and a `cores\mkxp-z_libretro.info` marker. Use
+`--skip-core` only for a packing smoke test; that package cannot run the game.
 
 The first game upload is ~1.4 GB / ~26,000 files and is resumable. `--skip-data`
 launches the installed app with the game already on the console and downloads
@@ -155,7 +173,7 @@ described in `docs/INSTALL_XBOX.md`.
 | View / Back | Registered item / Ready Menu (SPECIAL) |
 | LB | Cycle fast-forward 1× → 1.5× → 2× (AUX1) |
 | RB | Page down (JUMPDOWN) + next page (AUX2) |
-| Menu / Start | Unused by Essentials |
+| Menu / Start | Toggle the launcher FPS counter (also sent as `Alt`, unused by Essentials) |
 | LT / RT | Unbound (CTRL/SHIFT disabled for safety) |
 
 No soft reset shortcut is provided: the game's Readme warns that soft reset can break
@@ -175,49 +193,58 @@ The `build/shots/...` screenshots and logs named below are from the local test
 console and are not included in this repository (`build/` is ignored). The tests
 used a UWP-target mkxp-z core DLL and ANGLE files supplied outside this repository.
 
-Tested on 2026-12-20 on an Xbox Series S (OS 10.0.26100.9691), package
-`RPGMakerXPUWP_1.0.4.0_x64__zb34ax5fk9btt`, game data in `LocalState\Game`:
+Tested on 2026-12-21 on an Xbox Series S (OS 10.0.26100.9691), package
+`RPGMakerXPUWP_1.0.17.0_x64__zb34ax5fk9btt`, game data in `LocalState\Game`:
 
-- Device Portal install and update succeed; updating from 1.0.0.0 → 1.0.1.0 →
-  1.0.2.0 → 1.0.3.0 → 1.0.4.0 kept `LocalState` (game files, save folder, preload
-  script, overrides).
-- The launcher loads `cores\mkxp-z_libretro.dll` with `LoadPackagedLibrary`, creates
-  an ANGLE ES2 context on a 1920×1080 surface (D3D11), and creates the 512×384
-  frontend FBO.
-- All 12 `core_options.json` overrides are applied. The core mounts the game and
-  `LocalState\System`, loads `Scripts\Preload\fixnum.rb`, starts Ruby 3.3.10
-  (wasm32-wasip2), and `retro_load_game` returns true (~18 s after launch).
-- XAudio2 initializes at 48 kHz stereo PCM16. The 1.0.1.0 debug package (same
-  engine, extra core logs) showed the title screen ("New Game / Options / Quit
-  Game") about 28 s after launch. The final 1.0.2.0 package reached the title
-  screen, then the game's auto-playing intro and an in-game dialog by 60 s after
-  launch. The screen is upright, the text is readable, and the 4:3 image is
-  fitted to 1440×1080 at 1080p.
-- The 1.0.2.0 game loop ran for more than 6 minutes at 5 s averages of 57–60 fps
-  (short dips to 37–54 fps during script loading/transition), and the game kept
-  advancing through its intro with no crash.
-- A frozen-frame bug after ~2.9 h of console uptime was caused by 64-bit overflow in
-  the launcher QPC-to-microseconds conversion. It is fixed in `log_time_us()`; the
-  60 s+ and 6 minute runs above were on the fixed build.
-- Controller play was tested on the console with 1.0.4.0: title screen → New Game
-  → intro cutscene → name entry ("Mai") → "So you're Mai?" Yes/No prompt → intro
-  dialog → Littleroot Town (Mom dialog) → in-game Options menu. Button presses
-  reached the game (pad mask changes in the log). The 146 five-second windows in
-  the saved log have a median of 57 fps; 125 are 53–60 fps, and 21 are below
-  53 fps (12 below 50 fps, minimum 31.2 fps) during loading and transitions.
-- Freeze at the "So you're Mai?" Yes/No prompt (fixed in 1.0.4.0): pressing Yes
-  runs event commands "Prepare for Transition" (`Graphics.freeze`), Wait, then
-  "Execute Transition" (`Graphics.transition`). In the libretro core a frozen
-  `Graphics.update` did not yield to the frontend, so the core clock
-  (`System.uptime`) stood still and the time-based Wait never ended. The 1.0.3.0
-  diagnostic build logged `gfx: update while frozen` spin counts and a stuck
-  `retro_run`. The core used here carries a fix that makes a frozen update yield
-  to the launcher without a redraw. The 1.0.4.0 log shows `gfx: freeze` then
-  `unfreeze after transition` after the Yes press, and frames continue.
-- The 1.0.5.0 launcher package was built after this test and is not installed on
-  the console yet. Launcher changes since 1.0.4.0 are diagnostics only: the
-  watchdog ignores the first loading frame and shared launcher status fields use
-  interlocked access.
+- **Performance update**: Device Portal update kept `LocalState` (game files,
+  saves, preload scripts). The launcher applies all 14 `core_options.json`
+  overrides, including `mkxp-z_enableBlitting=enabled`, and copies the packaged
+  overrides into `LocalState` before it loads the core. The core loads both preload
+  scripts (`fixnum.rb` and `perf.rb`), sets a 60 fps target, and renders one new
+  frame per presented frame (rendered fps equals shown fps).
+- **Fresh preload test**: before the 1.0.17.0 launch, both `.rb` files were deleted
+  from `LocalState\System\mkxp-z\Scripts\Preload` and the update was installed
+  without uploading overrides. The 1.0.17.0 host copied `fixnum.rb`, `perf.rb` and
+  `mkxp.json` from the package into `LocalState`, and the game booted normally.
+- **Title screen**: 60.0–60.2 fps in steady 5 s windows after loading (the first
+  loading windows were 58.9 and 54.1 fps).
+- **Overworld, idle**: 59.9–60.0 fps in steady 5 s windows; 300 new frames and 300
+  presented frames per window. Host `retro_run` averaged 15.85 ms. In one
+  5,400-update window `perf.rb` logged a `TilemapRenderer#update` average of 0.13 ms,
+  with 280 idle frames per 300, 20 autotile animation updates, and 0 original-update
+  fallbacks.
+- **Overworld, moving**: in the continuous walking/scrolling test window the game
+  held 58.9 fps (296 new / 296 presented in 5 s). `TilemapRenderer#update` averaged
+  1.22 ms over that window (6 idle, 255 scroll, 0 autotile-only, 34 shift, 5
+  original fallbacks). Later idle windows returned to 59.9 fps. No Ruby errors
+  occurred.
+- **FPS counter**: the screenshot shows the label at 59.5 fps in the top-left
+  corner. Pressing Menu / Start logs `hud: FPS counter off` and `hud: FPS counter
+  on` and toggles the label (verified in the 60 fps test logs).
+- **Final package check**: 1.0.17.0 booted to the title screen and the existing
+  overworld save. Steady 5 s windows held 59.9–60.0 fps with 300 new / 300 presented
+  frames; loading/transition windows dipped to 55.4–57.9 fps. The final log has no
+  profiling lines, no Ruby errors, no startup exception lines and no unhandled
+  crashes; the screenshot shows the 60.0 FPS label in the top-left corner. The
+  detailed tilemap timing and movement numbers above come from the 1.0.15.0 test
+  package, which had temporary profiling logs; 1.0.17.0 removes those logs and uses
+  the same game scripts.
+- **Play test**: the user played the 1.0.15.0 test package (the same fast-path
+  logic) and reported that it runs well.
+- **Base verification (1.0.4.0)**: Device Portal install and update kept
+  `LocalState` from 1.0.0.0 through 1.0.4.0. The launcher loaded
+  `cores\mkxp-z_libretro.dll` with `LoadPackagedLibrary`, created an ANGLE ES2
+  context on a 1920×1080 surface (D3D11) and a 512×384 frontend FBO, and started
+  Ruby 3.3.10 (wasm32-wasip2). The 1.0.1.0–1.0.2.0 runs reached the title screen,
+  intro and an in-game dialog with upright video, readable text and 4:3 scaling
+  (1440×1080 at 1080p). Controller play with 1.0.4.0 reached the title screen, New
+  Game, intro, name entry, Littleroot Town and the Options menu; button presses
+  reached the game. The 146 five-second windows in that log had a median of 57 fps.
+  XAudio2 initialized at 48 kHz stereo PCM16.
+- **Fixes kept from earlier builds**: a freeze at the "So you're Mai?" prompt
+  (frozen `Graphics.update` did not yield to the frontend during a transition) was
+  fixed in the core; a frozen-frame bug after ~2.9 h uptime (64-bit overflow in the
+  launcher QPC-to-microseconds conversion) was fixed in `log_time_us()`.
 
 ### Not verified / limits
 

@@ -1,6 +1,7 @@
 {
   "mkxp-z_rgssVersion": "1",
   "mkxp-z_subImageFix": "enabled",
+  "mkxp-z_enableBlitting": "enabled",
   "mkxp-z_threadedAudio": "disabled",
   "mkxp-z_SESourceCount": "16",
   "mkxp-z_loadFontsIntoMemory": "enabled",
@@ -10,5 +11,6 @@
   "mkxp-z_button-22": "none",
   "mkxp-z_scancode-6": "button-13",
   "mkxp-z_scancode-29": "button-11",
-  "mkxp-z_preload-6669786e756d2e7262": "enabled"
+  "mkxp-z_preload-6669786e756d2e7262": "enabled",
+  "mkxp-z_preload-706572662e7262": "enabled"
 }

@@ -18,6 +18,9 @@
 #define RETRO_DEVICE_INDEX_ANALOG_LEFT 0
 #define RETRO_DEVICE_INDEX_ANALOG_RIGHT 1
 #endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
 
 /* ------------------------------------------------------------------ core API */
 
@@ -95,6 +98,7 @@ static volatile LONG g_phase = 0; /* 0 idle, 1 retro_run, 2 present, 3 pacing */
 static volatile LONG64 g_phase_start_us = 0;
 static volatile LONG g_watchdog_on = 0;
 static volatile LONG g_frames_total = 0;
+static volatile LONG g_rendered_total = 0; /* new frames from the core, not duplicates */
 static volatile LONG g_pad_polls = 0;
 static volatile LONG g_pad_inpoll = 0;
 static volatile LONG g_pad_ok = -1;
@@ -108,6 +112,8 @@ static void atomic_write_long(volatile LONG* p, LONG v) { InterlockedExchange(p,
 static void atomic_write_long64(volatile LONG64* p, LONG64 v) { InterlockedExchange64(p, v); }
 
 static int g_core_log_count = 0;
+static int g_show_fps = 1;
+static int g_prev_start_phys = 0;
 
 #define MAX_OPTIONS 700
 struct OptionEntry {
@@ -157,6 +163,7 @@ static int g_overrides_loaded = 0;
 static const char* const k_builtin_overrides[][2] = {
     {"mkxp-z_rgssVersion", "1"},
     {"mkxp-z_subImageFix", "enabled"},
+    {"mkxp-z_enableBlitting", "enabled"},
     {"mkxp-z_threadedAudio", "disabled"},
     {"mkxp-z_SESourceCount", "16"},
     {"mkxp-z_loadFontsIntoMemory", "enabled"},
@@ -167,6 +174,7 @@ static const char* const k_builtin_overrides[][2] = {
     {"mkxp-z_scancode-6", "button-13"},
     {"mkxp-z_scancode-29", "button-11"},
     {"mkxp-z_preload-6669786e756d2e7262", "enabled"}, /* fixnum.rb */
+    {"mkxp-z_preload-706572662e7262", "enabled"}, /* perf.rb */
 };
 
 static void trim_copy(char* dst, size_t cap, const char* src) {
@@ -268,6 +276,72 @@ static void load_overrides(void) {
         if (n >= 0) source = path;
     }
     host_log("core options overrides: %d entries, effective %d, source %s", n, g_override_count, source);
+}
+
+static int copy_packaged_file(const char* src, const char* dst) {
+    FILE* in = fopen(src, "rb");
+    if (!in) return 0;
+    FILE* out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        return -1;
+    }
+    char buf[4096];
+    int ok = 1;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = 0;
+            break;
+        }
+    }
+    if (ferror(in)) ok = 0;
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    if (!ok) remove(dst);
+    return ok ? 1 : -1;
+}
+
+/* Install the runtime overrides that are staged inside the app package.
+   This runs before the core loads, so a fresh release install has the preload
+   scripts and mkxp.json override without a separate deploy step. */
+static void install_packaged_overrides(void) {
+    char dir[1300], src[1400], dst[1400];
+    snprintf(dir, sizeof dir, "%s\\System\\mkxp-z", g_save_root);
+    CreateDirectoryA(dir, NULL);
+    snprintf(dir, sizeof dir, "%s\\System\\mkxp-z\\Scripts", g_save_root);
+    CreateDirectoryA(dir, NULL);
+    snprintf(dir, sizeof dir, "%s\\System\\mkxp-z\\Scripts\\Preload", g_save_root);
+    CreateDirectoryA(dir, NULL);
+    int copied = 0, failed = 0, absent = 0;
+    static const char* const preloads[] = { "fixnum.rb", "perf.rb" };
+    for (size_t i = 0; i < sizeof preloads / sizeof preloads[0]; i++) {
+        snprintf(src, sizeof src, "%s\\overrides\\preload\\%s", g_exe_dir, preloads[i]);
+        snprintf(dst, sizeof dst, "%s\\%s", dir, preloads[i]);
+        int r = copy_packaged_file(src, dst);
+        if (r > 0) {
+            copied++;
+            host_log("packaged preload installed: %s", dst);
+        } else if (r < 0) {
+            failed++;
+            host_log("packaged preload copy failed: %s", dst);
+        } else {
+            absent++;
+        }
+    }
+    snprintf(src, sizeof src, "%s\\overrides\\game\\mkxp.json", g_exe_dir);
+    snprintf(dst, sizeof dst, "%s\\Game\\mkxp.json", g_save_root);
+    int r = copy_packaged_file(src, dst);
+    if (r > 0) {
+        copied++;
+        host_log("packaged override installed: %s", dst);
+    } else if (r < 0) {
+        failed++;
+        host_log("packaged override copy failed: %s", dst);
+    } else {
+        absent++;
+    }
+    host_log("packaged overrides installed: %d copied, %d failed, %d absent", copied, failed, absent);
 }
 
 static OptionEntry* option_find(const char* key) {
@@ -384,6 +458,13 @@ static void input_poll_cb(void) {
         host_log("pad: host_pad_poll ok=%d", pad_ok);
         atomic_write_long(&g_pad_ok, pad_ok);
     }
+    int start_down = pad_ok && (b & HOST_PAD_START);
+    if (start_down && !g_prev_start_phys) {
+        g_show_fps = !g_show_fps;
+        host_render_set_fps_visible(g_show_fps);
+        host_log("hud: FPS counter %s", g_show_fps ? "on" : "off");
+    }
+    g_prev_start_phys = start_down;
     InterlockedIncrement(&g_pad_polls);
     atomic_write_long64(&g_pad_last_poll_us, (LONG64)host_now_us());
     g_axis_lx = lx;
@@ -467,16 +548,17 @@ static void video_refresh_cb(const void* data, unsigned width, unsigned height, 
     g_last_frame_w = (int)width;
     g_last_frame_h = (int)height;
     g_have_frame = 1;
-    if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-        g_last_is_hw = 1;
-        return;
-    }
     if (data == NULL) {
         /* Duplicate of the previous frame: keep the existing texture/FBO. */
         return;
     }
-    g_last_is_hw = 0;
-    host_render_upload_soft(data, (int)width, (int)height, (int)pitch);
+    if (data == RETRO_HW_FRAME_BUFFER_VALID) {
+        g_last_is_hw = 1;
+    } else {
+        g_last_is_hw = 0;
+        host_render_upload_soft(data, (int)width, (int)height, (int)pitch);
+    }
+    InterlockedIncrement(&g_rendered_total);
 }
 
 static void note_geometry(int pending) {
@@ -727,6 +809,42 @@ static void apply_pending_fbo(void) {
     }
 }
 
+static HANDLE g_pace_timer = NULL;
+static int g_pace_timer_failed = 0;
+
+static void wait_until_us(uint64_t target_us) {
+    if (!g_pace_timer && !g_pace_timer_failed) {
+        g_pace_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!g_pace_timer) {
+            g_pace_timer_failed = 1;
+            host_log("pace: high-resolution timer unavailable (%lu)", (unsigned long)GetLastError());
+        }
+    }
+    for (;;) {
+        if (host_should_exit()) return;
+        uint64_t now = host_now_us();
+        if (now >= target_us) return;
+        uint64_t rem = target_us - now;
+        if (rem > 1500ull) {
+            if (g_pace_timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)((rem - 700ull) * 10ull);
+                if (SetWaitableTimer(g_pace_timer, &due, 0, NULL, NULL, FALSE)) {
+                    WaitForSingleObject(g_pace_timer, 100);
+                    continue;
+                }
+            }
+            unsigned ms = (unsigned)((rem - 700ull) / 1000ull);
+            if (ms > 16) ms = 16;
+            if (ms > 0) Sleep(ms);
+            else YieldProcessor();
+        } else {
+            /* Short busy-wait for the last part of the frame keeps jitter below 1 ms. */
+            YieldProcessor();
+        }
+    }
+}
+
 static void pace_frame(uint64_t* next_us, uint64_t period_us) {
     uint64_t now = host_now_us();
     if (*next_us == 0) *next_us = now;
@@ -735,18 +853,7 @@ static void pace_frame(uint64_t* next_us, uint64_t period_us) {
         *next_us = now; /* running far behind: reset the schedule */
         return;
     }
-    while (now < *next_us) {
-        uint64_t rem = *next_us - now;
-        if (rem > 2500ull) {
-            unsigned ms = (unsigned)((rem - 1200ull) / 1000ull);
-            if (ms > 16) ms = 16;
-            if (ms > 0) Sleep(ms);
-        } else {
-            SwitchToThread();
-        }
-        if (host_should_exit()) return;
-        now = host_now_us();
-    }
+    if (now < *next_us) wait_until_us(*next_us);
 }
 
 static void set_phase(LONG phase) {
@@ -798,6 +905,9 @@ static int run_session(void) {
     g_slow_run_logs = 0;
     g_slow_present_logs = 0;
     g_core_log_count = 0;
+    g_prev_start_phys = 0;
+    host_render_set_fps_visible(g_show_fps);
+    host_render_set_fps(-1.0f);
     memset(&g_hw, 0, sizeof g_hw);
     memset(&g_av_info, 0, sizeof g_av_info);
     g_pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
@@ -876,6 +986,16 @@ static int run_session(void) {
         return 0;
     }
     host_log("core: retro_load_game succeeded");
+    {
+        static const char* const eff_keys[] = {
+            "mkxp-z_rgssVersion", "mkxp-z_subImageFix", "mkxp-z_enableBlitting",
+            "mkxp-z_textureSync", "mkxp-z_threadedAudio", "mkxp-z_SESourceCount"
+        };
+        for (size_t i = 0; i < sizeof eff_keys / sizeof eff_keys[0]; i++) {
+            OptionEntry* oe = option_find(eff_keys[i]);
+            host_log("core option effective %s = %s", eff_keys[i], oe ? oe->value : "(unset)");
+        }
+    }
 
     memset(&g_av_info, 0, sizeof g_av_info);
     api.get_system_av_info(&g_av_info);
@@ -906,7 +1026,20 @@ static int run_session(void) {
     if (period_us < 1000) period_us = 1000;
     uint64_t next_us = host_now_us();
     uint64_t t_log = next_us;
-    int frames = 0, fps_frames = 0;
+    int frames = 0;
+    int win_frames = 0;
+    uint64_t win_run_sum = 0, win_run_max = 0;
+    uint64_t win_draw_sum = 0, win_draw_max = 0;
+    uint64_t win_swap_sum = 0, win_swap_max = 0;
+    uint64_t win_pace_sum = 0, win_pace_max = 0;
+    uint64_t win_gap_max = 0, last_present_done = 0;
+    int win_gap_lt15 = 0, win_gap_15_18 = 0, win_gap_18_20 = 0;
+    int win_gap_20_25 = 0, win_gap_25_33 = 0, win_gap_gt33 = 0;
+    LONG win_polls_start = atomic_read_long(&g_pad_polls);
+    atomic_write_long(&g_rendered_total, 0);
+    LONG win_rendered_start = 0;
+    LONG fps_rendered_last = 0;
+    uint64_t fps_time_last = host_now_us();
     host_log("core: entering main loop (%.3f fps target)", fps);
     InterlockedExchange(&g_watchdog_on, 1);
 
@@ -916,21 +1049,29 @@ static int run_session(void) {
         uint64_t t_run0 = host_now_us();
         api.run();
         uint64_t t_run1 = host_now_us();
-        if (t_run1 - t_run0 > 400000ull && g_slow_run_logs < 30) {
+        uint64_t run_dt = t_run1 - t_run0;
+        if (run_dt > 400000ull && g_slow_run_logs < 30) {
             g_slow_run_logs++;
             host_log("slow: retro_run took %llu ms (frames=%d)",
-                     (unsigned long long)((t_run1 - t_run0) / 1000ull), frames);
+                     (unsigned long long)(run_dt / 1000ull), frames);
         }
         set_phase(2);
         apply_pending_fbo();
+        uint64_t draw_dt = 0, swap_dt = 0;
+        int presented = 0;
         if (g_have_frame) {
             uint64_t t_pr0 = host_now_us();
             host_render_present(g_last_frame_w, g_last_frame_h, g_last_is_hw);
             uint64_t t_pr1 = host_now_us();
-            if (t_pr1 - t_pr0 > 400000ull && g_slow_present_logs < 30) {
+            uint64_t pres_dt = t_pr1 - t_pr0;
+            swap_dt = host_gl_swap_last_us();
+            if (swap_dt > pres_dt) swap_dt = pres_dt;
+            draw_dt = pres_dt - swap_dt;
+            presented = 1;
+            if (pres_dt > 400000ull && g_slow_present_logs < 30) {
                 g_slow_present_logs++;
                 host_log("slow: present took %llu ms (frames=%d)",
-                         (unsigned long long)((t_pr1 - t_pr0) / 1000ull), frames);
+                         (unsigned long long)(pres_dt / 1000ull), frames);
             }
             if (frames < 4) {
                 host_log("frame %d presented: %dx%d %s (fbo %dx%d, joypad 0x%04x)", frames,
@@ -939,16 +1080,71 @@ static int run_session(void) {
             }
         }
         set_phase(3);
+        uint64_t after_present = host_now_us();
         frames++;
-        fps_frames++;
+        win_frames++;
+        LONG rendered_now = atomic_read_long(&g_rendered_total);
         atomic_write_long(&g_frames_total, frames);
-        uint64_t now = host_now_us();
-        if (now - t_log >= 5000000ull) {
-            host_log("perf: %.1f fps over %d frames", (double)fps_frames * 1e6 / (double)(now - t_log), fps_frames);
-            fps_frames = 0;
-            t_log = now;
+        win_run_sum += run_dt;
+        if (run_dt > win_run_max) win_run_max = run_dt;
+        win_draw_sum += draw_dt;
+        if (draw_dt > win_draw_max) win_draw_max = draw_dt;
+        win_swap_sum += swap_dt;
+        if (swap_dt > win_swap_max) win_swap_max = swap_dt;
+        if (presented) {
+            if (last_present_done && after_present > last_present_done) {
+                uint64_t gap = after_present - last_present_done;
+                if (gap > win_gap_max) win_gap_max = gap;
+                if (gap < 15000ull) win_gap_lt15++;
+                else if (gap < 18000ull) win_gap_15_18++;
+                else if (gap < 20000ull) win_gap_18_20++;
+                else if (gap < 25000ull) win_gap_20_25++;
+                else if (gap < 33000ull) win_gap_25_33++;
+                else win_gap_gt33++;
+            }
+            last_present_done = after_present;
         }
+        /* The overlay shows the real game frame rate: new frames from the core,
+           including duplicates only when the core presents them again. */
+        if (after_present - fps_time_last >= 500000ull) {
+            uint64_t fdt = after_present - fps_time_last;
+            if (fdt <= 1500000ull) {
+                host_render_set_fps((float)((double)(rendered_now - fps_rendered_last) * 1e6 / (double)fdt));
+            }
+            fps_time_last = after_present;
+            fps_rendered_last = rendered_now;
+        }
+        if (after_present - t_log >= 5000000ull) {
+            double secs = (double)(after_present - t_log) / 1e6;
+            int wf = win_frames > 0 ? win_frames : 1;
+            LONG polls_now = atomic_read_long(&g_pad_polls);
+            int win_rendered = (int)(rendered_now - win_rendered_start);
+            host_log("perf: shown %.1f fps, rendered %.1f fps (%d new / %d presented) | run avg %.2f max %.2f ms | draw avg %.2f max %.2f | swap avg %.2f max %.2f | pace avg %.2f max %.2f | maxgap %.1f ms gaps <15:%d 15-18:%d 18-20:%d 20-25:%d 25-33:%d >33:%d | polls %ld",
+                     (double)win_frames / secs, (double)win_rendered / secs, win_rendered, win_frames,
+                     win_run_sum / 1000.0 / wf, win_run_max / 1000.0,
+                     win_draw_sum / 1000.0 / wf, win_draw_max / 1000.0,
+                     win_swap_sum / 1000.0 / wf, win_swap_max / 1000.0,
+                     win_pace_sum / 1000.0 / wf, win_pace_max / 1000.0,
+                     win_gap_max / 1000.0, win_gap_lt15, win_gap_15_18, win_gap_18_20,
+                     win_gap_20_25, win_gap_25_33, win_gap_gt33, (long)(polls_now - win_polls_start));
+            win_frames = 0;
+            win_run_sum = win_run_max = 0;
+            win_draw_sum = win_draw_max = 0;
+            win_swap_sum = win_swap_max = 0;
+            win_pace_sum = win_pace_max = 0;
+            win_gap_max = 0;
+            win_gap_lt15 = win_gap_15_18 = win_gap_18_20 = 0;
+            win_gap_20_25 = win_gap_25_33 = win_gap_gt33 = 0;
+            win_polls_start = polls_now;
+            win_rendered_start = rendered_now;
+            t_log = after_present;
+        }
+        uint64_t t_pace0 = host_now_us();
         pace_frame(&next_us, period_us);
+        uint64_t t_pace1 = host_now_us();
+        uint64_t pace_dt = t_pace1 - t_pace0;
+        win_pace_sum += pace_dt;
+        if (pace_dt > win_pace_max) win_pace_max = pace_dt;
     }
     InterlockedExchange(&g_watchdog_on, 0);
     set_phase(0);
@@ -1091,6 +1287,7 @@ extern "C" int host_main(void) {
     snprintf(g_save_dir, sizeof g_save_dir, "%s\\Save", g_save_root);
     CreateDirectoryA(g_system_dir, NULL);
     CreateDirectoryA(g_save_dir, NULL);
+    install_packaged_overrides();
 
     if (host_gl_make_current() == 0) {
         if (host_render_init() != 0) host_log("render init failed; running without screen output");

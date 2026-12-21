@@ -53,6 +53,7 @@ void* host_egl_surface(void);
 void* host_egl_context(void);
 int host_gl_make_current(void);
 int host_gl_swap(void);
+uint64_t host_gl_swap_last_us(void);
 int host_pad_poll(uint32_t* buttons, int32_t* lx, int32_t* ly, int32_t* rx, int32_t* ry);
 typedef void (*host_key_callback_t)(int down, unsigned retro_key, uint32_t character, uint16_t modifiers);
 void host_set_key_callback(host_key_callback_t cb);
@@ -72,6 +73,8 @@ unsigned host_render_fbo_id(void);
 int host_render_fbo_size(int* w, int* h);
 void host_render_upload_soft(const void* xrgb, int w, int h, int pitch);
 void host_render_present(int src_w, int src_h, int is_hw);
+void host_render_set_fps(float fps);
+void host_render_set_fps_visible(int visible);
 void host_render_message(const char* title, const char* const* lines, int nlines, int frame,
                          int accent_r, int accent_g, int accent_b, const char* footer);
 

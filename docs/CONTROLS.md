@@ -2,15 +2,18 @@
 
 This port runs **Pokemon Eternal Emerald Complete** (Pokémon Essentials v21.1, RPG Maker XP)
 on the **mkxp-z libretro core**. The Xbox controller map is applied with official mkxp-z
-core options, not with a Ruby script. One small Ruby preload script only restores the
-`Fixnum`/`Bignum` constants for Ruby 3.3 compatibility. The files are:
+core options, not with a Ruby script. Two small Ruby preload scripts adjust
+compatibility and performance: `fixnum.rb` restores the `Fixnum`/`Bignum` constants
+and sets 60 fps; `perf.rb` adds a lazy fast path for the game's custom
+`TilemapRenderer`. The files are:
 
 | File | Purpose |
 | --- | --- |
 | `runtime/core_options.json` | Flat `"mkxp-z_*": "value"` map. The host must return these values from `RETRO_ENVIRONMENT_GET_VARIABLE`. |
 | `runtime/input_profile.json` | Machine-readable Xbox button to libretro joypad ID map, left-stick rule, and the full game action table. |
-| `runtime/game_overrides/mkxp.json` | Small, strict-JSON replacement for the game's `mkxp.json`, uploaded over `LocalState\Game\mkxp.json`. |
-| `runtime/preload/fixnum.rb` | Preload shim uploaded to `LocalState\System\mkxp-z\Scripts\Preload\fixnum.rb`; aliases the removed Ruby 3.2+ constants `Fixnum` and `Bignum` to `Integer`. |
+| `runtime/game_overrides/mkxp.json` | Small, strict-JSON replacement for the game's `mkxp.json`; staged as `overrides\game\mkxp.json` and copied by the host over `LocalState\Game\mkxp.json` at startup (`deploy_xbox.py` sends it too). |
+| `runtime/preload/fixnum.rb` | Preload shim staged as `overrides\preload\fixnum.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload\fixnum.rb` at startup; aliases the removed Ruby 3.2+ constants `Fixnum` and `Bignum` to `Integer` and sets `Graphics.frame_rate = 60`. |
+| `runtime/preload/perf.rb` | Preload script staged as `overrides\preload\perf.rb` and copied by the host to `LocalState\System\mkxp-z\Scripts\Preload\perf.rb` at startup; installs the lazy `TilemapRenderer` fast path on the first `Graphics.update`. |
 
 Source references below are from `white-axe/mkxp-z`, branch `libretro`, commit
 `1bff60b` (2026-12-20), plus Pokémon Essentials v21.1 (`Maruno17/pokemon-essentials`,
@@ -35,7 +38,7 @@ USE = C; BACK = B; ACTION = A; JUMPUP = X; JUMPDOWN = Y; SPECIAL = Z; AUX1 = L; 
 | **View / Back** | `SELECT` 2 | `Z` 16 | `SPECIAL` | Opens the Ready Menu for the registered item and field moves (the Readme's "D" key). Changed from the core default **R3** so it does not need a stick click. |
 | **LB** | `L` 10 | `L` 17 | `AUX1` | Cycles fast-forward: 1x → 1.5x → 2x → 1x (the Readme's "Q" key). `Delta Speed Up` uses `Input::AUX1`. |
 | **RB** | `R` 11 | `Y` 15 **and** `R` 18 | `JUMPDOWN` + `AUX2` | Jumps down one page in lists and storage boxes (changed from **L3**). `AUX2` keeps its default RB binding, so it also turns the next page in the Book System. |
-| **Menu / Start** | `START` 3 | `Alt` 23 | `ALT` | Unused by Essentials. The host may reserve it for its own overlay. |
+| **Menu / Start** | `START` 3 | `Alt` 23 | `ALT` | Toggles the launcher FPS counter (on by default). The button is also passed to the game as `Alt`, which Essentials leaves unused. |
 | **LT** | `L2` 12 | *none* | *none* | Disabled. `Input::CTRL` is unbound to prevent the title-screen save-delete combo and debug cheats. |
 | **RT** | `R2` 13 | *none* | *none* | Disabled. `Input::SHIFT` is only for debug recompile. |
 | **L3** | `L3` 14 | *none* | *none* | Unused after `JUMPDOWN` moved to RB. |
@@ -101,6 +104,7 @@ are the supported remapping path in the libretro core.
 | --- | --- | --- |
 | `mkxp-z_rgssVersion` | `1` | Fixes the engine to RPG Maker XP / RGSS1 instead of guessing. |
 | `mkxp-z_subImageFix` | `enabled` | Same setting the core enables by default on OpenGL ES; avoids tile and text texture sync bugs under ANGLE. |
+| `mkxp-z_enableBlitting` | `enabled` | Uses native GLES framebuffer blitting (`glBlitFramebuffer`) for the screen buffer; measured lower frame cost on the console. |
 | `mkxp-z_threadedAudio` | `disabled` | The UWP host does not implement `SET_AUDIO_CALLBACK`, so the core uses its standard per-frame audio path. The core's audio callback (`audio_render`) renders into XAudio2 buffers from the main loop. |
 | `mkxp-z_SESourceCount` | `16` | Raises OpenAL SE voices from 6 to 16 so battle and UI sounds do not cut each other off. Allowed range is 6–64. |
 | `mkxp-z_loadFontsIntoMemory` | `enabled` | The game's `Fonts` folder is only about 0.2 MB (8 TTF files). Keeping fonts in memory avoids repeated small reads from UWP storage. |
@@ -111,6 +115,7 @@ are the supported remapping path in the libretro core.
 | `mkxp-z_scancode-6` | `button-13` | Keyboard fallback only: C key maps to `USE` (`Input::C`), an Essentials default. |
 | `mkxp-z_scancode-29` | `button-11` | Keyboard fallback only: Z key maps to `ACTION` (`Input::A`). The libretro default maps Z to `USE`, which matches newer RPG Maker versions but not Essentials v21.1, where Z is the Mega/Z-Move/Pause key in this game's Readme. |
 | `mkxp-z_preload-6669786e756d2e7262` | `enabled` | Enables the hosted preload script `fixnum.rb` (the suffix is the UTF-8 file name in hex). The core's default for user preload scripts is disabled, so this option is required. |
+| `mkxp-z_preload-706572662e7262` | `enabled` | Enables the hosted preload script `perf.rb` (UTF-8 file name in hex). |
 
 All keys and values were checked against `src/core-options.h` (`RETROPAD_OPTIONS` and
 `BUTTON_OPTIONS` macros) and the parser in `src/core.cpp`.
@@ -128,7 +133,7 @@ for troubleshooting; only the overrides above are in `runtime/core_options.json`
 | `mkxp-z_battleTest` | `disabled` | Start in battle-test mode. Reset required. |
 | `mkxp-z_frameSkip` | `disabled` | `inherit`, `enabled`, `disabled`. |
 | `mkxp-z_subImageFix` | `default` | Default is enabled on OpenGL ES/ANGLE. Values: `inherit`, `default`, `enabled`, `disabled`. |
-| `mkxp-z_enableBlitting` | `default` | Default is disabled on Windows, enabled elsewhere. Values add `inherit`. |
+| `mkxp-z_enableBlitting` | `default` | Default is disabled on Windows, enabled elsewhere; this port sets `enabled`. Values add `inherit`. |
 | `mkxp-z_textureSync` | `default` (lazy) | `default`, `eager`, `lazy`. Try `eager` if tiles or text corrupt. |
 | `mkxp-z_threadedAudio` | `enabled` | `enabled` or `disabled`. Changes apply after reloading the game. This port sets `disabled` because the host has no audio-callback thread support. |
 | `mkxp-z_midiChorus` | `inherit` | `inherit`, `enabled`, `disabled`. |
@@ -159,16 +164,38 @@ Binding options:
   `mkxp-z_postload-<hex>` (hex is the UTF-8 file name). Values are `default`,
   `enabled`, `disabled`. The core enables only its built-in `kgl2_wrap.rb` and
   `win32_wrap.rb` preload scripts by default; user scripts need `enabled`.
-- This port ships one preload script, `fixnum.rb`. `deploy_xbox.py` uploads it to
-  `LocalState\System\mkxp-z\Scripts\Preload` (the host's system directory is
-  `LocalState\System`, so the sandbox path `/System/Scripts/Preload/fixnum.rb` maps
-  there), and the core option above enables it. The script runs before the game's own
-  scripts and adds:
+- This port ships two preload scripts, `fixnum.rb` and `perf.rb`. They are staged
+  in the app package as `overrides\preload\fixnum.rb` and
+  `overrides\preload\perf.rb`; at startup the host copies them to
+  `LocalState\System\mkxp-z\Scripts\Preload` before the core loads, so a fresh
+  install has both scripts. `deploy_xbox.py` uploads the same files for development
+  runs. The host's system directory is `LocalState\System`, so the sandbox paths
+  `/System/Scripts/Preload/fixnum.rb` and `/System/Scripts/Preload/perf.rb` map
+  there, and the two `mkxp-z_preload-*` options above enable them. `fixnum.rb` runs
+  before the game's own scripts and adds:
 
   ```ruby
   Fixnum = Integer unless defined?(Fixnum)
   Bignum = Integer unless defined?(Bignum)
+  Graphics.frame_rate = 60
   ```
+
+  `perf.rb` also loads before the game scripts, but it patches `TilemapRenderer`
+  lazily on the first `Graphics.update`, after the game defines that class. The lazy
+  install is needed because this game's `Main` script (413_Main.rb) uses its own
+  top-level loop and never calls `rgss_main`, so the core's postload scripts never
+  run for this game. The fast path:
+  - tracks `Table#[]=` and `Table#resize` writes to detect map data changes;
+  - reuses tile bitmaps when `TileSprite#set_bitmap` gets the same bitmap;
+  - handles idle, scroll, autotile and shift frames without the original per-cell
+    scan;
+  - falls back to the original `TilemapRenderer#update` for map, data, tone,
+    color, viewport, bridge or zoom changes, or a full refresh.
+
+  Before patching, `perf.rb` checks that `Table`, `TileSprite#set_bitmap`, the
+  required `TilemapRenderer` methods and constants, and the `Game_Map` subpixel
+  constants exist. If anything is missing, it logs one
+  `[perf] Tilemap fast path disabled` line and keeps the original renderer.
 
   The core captures preload-script options during `retro_load_game` (inside
   `init_sandbox`), so the host's option override is applied before the core decides
@@ -188,7 +215,9 @@ Troubleshooting switches (edit a copy of `runtime/core_options.json` to test):
 ## 3. Game overrides: `runtime/game_overrides/mkxp.json`
 
 The override is strict JSON (no comments), with only options that the libretro core
-actually reads from `mkxp.json`:
+actually reads from `mkxp.json`. The app package stages it as
+`overrides\game\mkxp.json`; at startup the host copies it over
+`LocalState\Game\mkxp.json` before loading the core.
 
 ```json
 {
@@ -276,6 +305,7 @@ The fan game's `Readme.txt` lists two serious soft-reset bugs:
 
 Therefore:
 
+- **Menu / Start toggles the launcher FPS counter**, not a reset.
 - Do **not** bind `retro_reset()` or any core reset command to a controller shortcut.
 - Do **not** add a Start+Select or Back+Start reset combo for this game.
 - To restart, close and relaunch the app. The game saves before entering the
@@ -307,6 +337,9 @@ Checked while writing these files:
 - Option values and JSON syntax were validated with `tools/make_payload_config.py` and
   `python -m json.tool`.
 
-Verified on Xbox with package 1.0.4.0: the launcher loads `core_options.json`, and
-the remapped buttons (A/B/X/Y, View, Y, LB, RB) work in the game. See the README for
-the test details.
+Verified on Xbox with packages 1.0.15.0 and 1.0.17.0: the launcher loads all 14
+`core_options.json` overrides, loads `fixnum.rb` and `perf.rb`, and the remapped
+buttons (A/B/X/Y, View, Y, LB, RB) work in the game. In the 1.0.17.0 test both
+preload files were deleted from `LocalState` before launch; the host copied them
+from the package and the game booted normally. The 60 fps setting, FPS counter
+toggle and tilemap fast path are covered in the README verification status.

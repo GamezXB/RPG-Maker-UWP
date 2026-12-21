@@ -109,7 +109,8 @@ python tools/pack_uwp.py
 `pack_uwp.py`:
 
 - stages `build\layout` with `RPGMakerXP.exe`, the supplied
-  `cores\mkxp-z_libretro.dll`, `core_options.json`, `input_profile.json`,
+  `cores\mkxp-z_libretro.dll`, `core_options.json`, `input_profile.json`, the
+  runtime override files (`overrides\game\mkxp.json`, `overrides\preload\*.rb`),
   `libEGL.dll`, `libGLESv2.dll`, `AppxManifest.xml`, generated `Assets\*.png`, a
   short `README.txt`, and a `cores\mkxp-z_libretro.info` marker;
 - takes the core from `--core` or `MKXP_CORE_DLL` (or the ignored
@@ -199,11 +200,13 @@ What `deploy_xbox.py` does:
    files) are uploaded too. Windows-only `Game.exe`, `RGSS104E.dll`,
    `x64-msvcrt-ruby310.dll`, `zlib1.dll`, and helper `.exe` files are skipped because
    the Xbox runs the mkxp-z core instead.
-6. Applies optional runtime overrides if present: files under `runtime\game_overrides\`
-   (including `mkxp.json`) are uploaded over `LocalState\Game`, and scripts in
-   `runtime\preload\` are uploaded to `LocalState\System\mkxp-z\Scripts\Preload`.
-   Core options (`core_options.json`) are packaged beside `RPGMakerXP.exe` and
-   loaded by the launcher at startup.
+6. The launcher applies the packaged overrides on every start: it copies
+   `overrides\game\mkxp.json` to `LocalState\Game\mkxp.json` and
+   `overrides\preload\*.rb` to `LocalState\System\mkxp-z\Scripts\Preload` before
+   loading the core, so a fresh install has the game config and preload scripts.
+   `deploy_xbox.py` also uploads the same files from `runtime\game_overrides\` and
+   `runtime\preload\` when present. Core options (`core_options.json`) are packaged
+   beside `RPGMakerXP.exe` and loaded by the launcher at startup.
 7. Launches the app, waits, saves a screenshot to `build\shots\latest.png`, prints the
    process working set (MB), and downloads `LocalState\rpgmakerxp.log` to
    `build\shots\rpgmakerxp_<tag>.log`.
@@ -222,9 +225,9 @@ below.
 | `--cert PATH` | Dev certificate `.cer` uploaded with the package (default: `build\TheCitadelDev.cer`). |
 | `--game PATH` | Fan game folder to upload (default: `..\pokemon`, or `RPGMAKERXP_GAME_SRC`). |
 | `--skip-install` | Use the already-installed package; only upload/launch. |
-| `--skip-data` | Do not upload game data or overrides; just launch and capture logs. |
+| `--skip-data` | Do not upload game data or overrides; just launch and capture logs (the launcher still installs the packaged overrides). |
 | `--overrides-only` | Do not upload the game tree; only apply runtime overrides/preload scripts, then launch. |
-| `--skip-overrides` | Upload game data but ignore `runtime\game_overrides` and `runtime\preload`. |
+| `--skip-overrides` | Upload game data but skip uploading `runtime\game_overrides` and `runtime\preload` (the launcher still installs the packaged overrides). |
 | `--clean` | Uninstall the package first. **Deletes `LocalState`, including saves and uploaded game data.** |
 | `--logs-only` | Only download and print `LocalState\rpgmakerxp.log`. |
 | `--wait SECONDS` | Wait before screenshot/log capture (default 20). |
@@ -291,8 +294,9 @@ the original remains in the PC folder; `LocalState\Game` is a copy on the consol
 
 Start **RPG Maker XP UWP** from Dev Home or the Xbox apps list. If the game data is
 missing, the host shows a launcher/help screen with the expected folder layout instead
-of crashing. Controller mapping, fast-forward, and in-game shortcuts are in
-[`CONTROLS.md`](CONTROLS.md).
+of crashing. A small FPS counter is drawn in the top-left corner by default; press
+**Menu / Start** to toggle it. Controller mapping, fast-forward, and in-game shortcuts
+are in [`CONTROLS.md`](CONTROLS.md).
 
 If the screen stays black, wait 10–20 seconds for the Ruby core to load the large
 plugin set, then fetch the log with:
